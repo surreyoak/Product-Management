@@ -9,6 +9,7 @@ import { DataTable, ColumnDef } from '../ui/DataTable';
 import { Modal } from '../ui/Modal';
 import { StatusText } from '../ui/StatusText';
 import { WorkspaceRecord } from '../../types/erp';
+import { buildTeamRoster } from '../../lib/teamRoster';
 
 const AD_PLATFORMS = ['Amazon Ads', 'Google Ads', 'Meta Ads', 'TikTok Ads', 'YouTube Ads', 'Email Marketing'];
 const SOCIAL_PLATFORMS = ['Instagram', 'Facebook', 'TikTok', 'YouTube', 'Pinterest', 'LinkedIn'];
@@ -250,24 +251,52 @@ export function MarketingAdsView() {
 }
 
 export function SocialMediaView() {
-  const { records, createRecord, updateRecord, deleteRecord } = useWorkspace();
+  const { records, usersList, createRecord, updateRecord, deleteRecord } = useWorkspace();
+  const { profile, firebaseUser, effectiveRole } = useAuth();
   const [modalOpen, setModalOpen] = useState(false);
+
+  const isAdmin = effectiveRole === 'Super Admin' || effectiveRole === 'Business Manager';
+  const teamRoster = buildTeamRoster(usersList, records.employees, profile);
+
   const [form, setForm] = useState({
     title: '',
     platform: 'Instagram',
+    contentFormat: 'Reel' as 'Post' | 'Reel' | 'Carousel' | 'Story',
     contentType: 'Reel / Short Video',
     caption: '',
     hashtags: '#InhireProducts #UKWellness',
     scheduledDate: new Date().toISOString().slice(0, 10),
-    assignedTo: 'Social Media Team',
-    status: 'Idea',
+    assignedTo: profile?.fullName || teamRoster[0]?.name || 'Social Media Manager',
+    status: 'Assigned',
     assetUrl: PRODUCT_IMAGES.multivitamin,
   });
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form.title.trim()) return;
-    await createRecord('social_posts', form.title.trim(), 'social', form.status, form);
+    const contentTypeLabel =
+      form.contentFormat === 'Reel'
+        ? 'Reel / Short Video'
+        : form.contentFormat === 'Carousel'
+          ? 'Carousel Post'
+          : form.contentFormat === 'Story'
+            ? 'Story Sequence'
+            : 'Static / Photo Post';
+    await createRecord(
+      'social_posts',
+      form.title.trim(),
+      'social',
+      form.status,
+      {
+        ...form,
+        contentType: contentTypeLabel,
+        createdDate: new Date().toISOString().slice(0, 10),
+        createdByName: profile?.fullName || profile?.email || 'Team Member',
+        createdByUid: firebaseUser?.uid || '',
+      },
+      false
+    );
+    setForm((prev) => ({ ...prev, title: '', caption: '' }));
     setModalOpen(false);
   };
 
@@ -275,7 +304,7 @@ export function SocialMediaView() {
     <div>
       <ModuleHeader
         title="Social Media Content Studio"
-        description="Plan and approve Instagram, Facebook, TikTok, YouTube, Pinterest, and LinkedIn posts across the Idea-to-Published workflow."
+        description="Plan and approve Instagram, Facebook, TikTok, YouTube, Pinterest, and LinkedIn posts and reels across the Idea-to-Published workflow."
         actions={
           <button
             type="button"
@@ -283,7 +312,7 @@ export function SocialMediaView() {
             className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#14263D] text-white rounded-md text-xs font-medium hover:bg-[#1e3757]"
           >
             <Plus className="w-3.5 h-3.5 text-[#C6A66B]" />
-            Schedule Post
+            Add Post / Reel
           </button>
         }
       />
@@ -308,46 +337,68 @@ export function SocialMediaView() {
 
       {/* Content Pipeline Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-        {records.social_posts.map((post) => (
-          <div key={post.id} className="bg-white border border-[#E5E8EE] rounded-lg p-4 flex flex-col justify-between">
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-2">
-                <span className="text-xs font-semibold text-[#176B68]">{post.payload.platform}</span>
-                <StatusText status={post.status} isDemo={post.isDemoData} />
+        {records.social_posts.map((post) => {
+          const fmt =
+            post.payload.contentFormat ||
+            (String(post.payload.contentType || '').toLowerCase().includes('reel') ? 'Reel' : 'Post');
+          return (
+            <div key={post.id} className="bg-white border border-[#E5E8EE] rounded-lg p-4 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <span className="text-xs font-semibold text-[#176B68]">
+                    {fmt} · {post.payload.platform}
+                  </span>
+                  <StatusText status={post.status} isDemo={post.isDemoData} />
+                </div>
+                <h3 className="text-sm font-semibold text-[#14263D]">{post.title}</h3>
+                <p className="text-xs text-slate-600 mt-1.5">{post.payload.caption}</p>
+                <div className="text-[11px] font-mono text-slate-400 mt-2">
+                  Due: {formatUKDate(post.payload.scheduledDate)} · Owner: {post.payload.assignedTo || 'Unassigned'}
+                </div>
               </div>
-              <h3 className="text-sm font-semibold text-[#14263D]">{post.title}</h3>
-              <p className="text-xs text-slate-600 mt-1.5">{post.payload.caption}</p>
-              <div className="text-[11px] font-mono text-slate-400 mt-2">
-                Scheduled: {formatUKDate(post.payload.scheduledDate)} · {post.payload.contentType}
-              </div>
-            </div>
 
-            <div className="mt-4 pt-3 border-t border-[#E5E8EE] flex items-center justify-between gap-2">
-              <select
-                value={post.status}
-                onChange={(e) => void updateRecord('social_posts', post.id, { status: e.target.value })}
-                className="text-xs border border-[#E5E8EE] rounded px-2 py-1 bg-[#F7F8FA]"
-              >
-                {SOCIAL_STAGES.map((st) => (
-                  <option key={st} value={st}>
-                    {st}
-                  </option>
-                ))}
-              </select>
-              <button type="button" onClick={() => void deleteRecord('social_posts', post.id)} className="p-1.5 text-slate-400 hover:text-rose-700">
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+              <div className="mt-4 pt-3 border-t border-[#E5E8EE] flex items-center justify-between gap-2">
+                <select
+                  value={post.status}
+                  onChange={(e) => void updateRecord('social_posts', post.id, { status: e.target.value })}
+                  className="text-xs border border-[#E5E8EE] rounded px-2 py-1 bg-[#F7F8FA]"
+                >
+                  {SOCIAL_STAGES.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
+                {(isAdmin || (Boolean(firebaseUser?.uid) && post.ownerId === firebaseUser?.uid)) && (
+                  <button type="button" onClick={() => void deleteRecord('social_posts', post.id)} className="p-1.5 text-slate-400 hover:text-rose-700">
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
-      <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title="New Social Media Post" maxWidth="lg">
+      <Modal isOpen={modalOpen} onClose={() => setModalOpen(false)} title="New Social Media Post / Reel" maxWidth="lg">
         <form onSubmit={handleSave} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Post Title *</label>
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1">Post / Reel Title *</label>
               <input required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Content Format</label>
+              <select
+                value={form.contentFormat}
+                onChange={(e) => setForm({ ...form, contentFormat: e.target.value as 'Post' | 'Reel' | 'Carousel' | 'Story' })}
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
+              >
+                <option value="Post">Post</option>
+                <option value="Reel">Reel / Short Video</option>
+                <option value="Carousel">Carousel</option>
+                <option value="Story">Story</option>
+              </select>
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Platform</label>
@@ -359,6 +410,32 @@ export function SocialMediaView() {
                 ))}
               </select>
             </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Assigned Team Member</label>
+              <select
+                value={form.assignedTo}
+                onChange={(e) => setForm({ ...form, assignedTo: e.target.value })}
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
+              >
+                {teamRoster.map((m) => (
+                  <option key={m.uid || m.name} value={m.name}>
+                    {m.name} — {m.role} ({m.department})
+                  </option>
+                ))}
+                {!teamRoster.some((m) => m.name === form.assignedTo) && form.assignedTo && (
+                  <option value={form.assignedTo}>{form.assignedTo}</option>
+                )}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Scheduled Date</label>
+              <input
+                type="date"
+                value={form.scheduledDate}
+                onChange={(e) => setForm({ ...form, scheduledDate: e.target.value })}
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono"
+              />
+            </div>
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Caption</label>
@@ -369,7 +446,7 @@ export function SocialMediaView() {
               Cancel
             </button>
             <button type="submit" className="px-4 py-2 text-xs bg-[#14263D] text-white rounded-md">
-              Save Post
+              Save Post / Reel
             </button>
           </div>
         </form>

@@ -510,27 +510,86 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         } else {
           batch.delete(doc(db, 'admins', uid));
         }
+
+        const empDoc = records.employees.find(
+          (e) =>
+            e.id === `emp_${uid}` ||
+            e.payload?.uid === uid ||
+            (targetUser?.email && String(e.payload?.email || '').toLowerCase() === targetUser.email.toLowerCase())
+        );
+        const nextDept = department || targetUser?.department || 'Management';
+        if (empDoc) {
+          batch.update(doc(db, 'employees', empDoc.id), {
+            payload: {
+              ...empDoc.payload,
+              uid,
+              role,
+              department: nextDept,
+              position: targetUser?.position || role,
+            },
+            updatedAt: serverTimestamp(),
+          });
+        } else if (targetUser) {
+          batch.set(doc(db, 'employees', `emp_${uid}`), {
+            workspaceId: 'inhire-uk',
+            ownerId: firebaseUser.uid,
+            title: targetUser.fullName || targetUser.email,
+            module: 'employees',
+            status: targetUser.status || 'Active',
+            isDemoData: false,
+            payload: {
+              uid,
+              email: targetUser.email,
+              fullName: targetUser.fullName || targetUser.email,
+              position: targetUser.position || role,
+              department: nextDept,
+              role,
+              reportingManager: profile.fullName || 'Super Admin',
+              joiningDate: new Date().toISOString().slice(0, 10),
+              assignedProjects: ['INHIRE PRODUCTS – UK E-commerce Launch 2026–2027'],
+              performanceScore: 100,
+            },
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
         await batch.commit();
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
       }
     },
-    [firebaseUser, profile, usersList]
+    [firebaseUser, profile, usersList, records.employees]
   );
 
   const updateUserStatus = useCallback(
     async (uid: string, status: 'Active' | 'Suspended') => {
       if (!firebaseUser || !profile) throw new Error('Sign in required');
       try {
-        await updateDoc(doc(db, 'users', uid), {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'users', uid), {
           status,
           updatedAt: serverTimestamp(),
         });
+        const targetUser = usersList.find((u) => u.uid === uid);
+        const empDoc = records.employees.find(
+          (e) =>
+            e.id === `emp_${uid}` ||
+            e.payload?.uid === uid ||
+            (targetUser?.email && String(e.payload?.email || '').toLowerCase() === targetUser.email.toLowerCase())
+        );
+        if (empDoc) {
+          batch.update(doc(db, 'employees', empDoc.id), {
+            status,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
       }
     },
-    [firebaseUser, profile]
+    [firebaseUser, profile, usersList, records.employees]
   );
 
   const createTeamMemberAccount = useCallback(

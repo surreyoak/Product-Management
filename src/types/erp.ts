@@ -439,7 +439,10 @@ export interface TaskPayload {
   description: string;
   department: DepartmentName;
   assignedTo: string;
+  assignedToUid?: string;
+  assignedToRole?: string;
   createdBy: string;
+  createdByUid?: string;
   projectId: string;
   priority: 'Low' | 'Medium' | 'High' | 'Urgent';
   startDate: string;

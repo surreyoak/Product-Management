@@ -55,13 +55,15 @@ import {
 import { StatusText } from '../ui/StatusText';
 import { Modal } from '../ui/Modal';
 import { calculateReorderQuantity } from '../../lib/scoring';
+import { SocialPostPayload, SocialTaskTracker } from './SocialTaskTracker';
+import { buildTeamRoster, isTaskAssignedToUser } from '../../lib/teamRoster';
 
 type DatePreset = 'Today' | '7D' | '30D' | '90D' | 'This Month' | 'This Year' | 'All Time' | 'Custom';
 type ChartGranularity = 'monthly' | 'daily';
 type ChartStyle = 'bar' | 'area';
 type ProductMetric = 'revenue' | 'units';
 type ResearchSort = 'score' | 'demand';
-type TaskQuickFilter = 'all' | 'due7' | 'overdue';
+type TaskQuickFilter = 'all' | 'mine' | 'due7' | 'overdue';
 type QuickEntryTab = 'order' | 'transaction' | 'task';
 
 const CHANNEL_COLORS = ['#14263D', '#176B68', '#C6A66B', '#475569'];
@@ -129,8 +131,9 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
     updateRecord,
     decideApproval,
     markNotificationRead,
+    pushNotification,
   } = useWorkspace();
-  const { getIdToken, profile, effectiveRole, canAccessModule } = useAuth();
+  const { getIdToken, profile, firebaseUser, effectiveRole, canAccessModule } = useAuth();
 
   const [preset, setPreset] = useState<DatePreset>('90D');
   const [customStart, setCustomStart] = useState<string>(() => {
@@ -194,11 +197,22 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
     reference: '',
   });
 
-  const [taskForm, setTaskForm] = useState({
+  const [taskForm, setTaskForm] = useState<{
+    title: string;
+    department: DepartmentName;
+    assignedTo: string;
+    assignedToUid?: string;
+    assignedToRole?: string;
+    priority: TaskPayload['priority'];
+    deadline: string;
+    description: string;
+  }>({
     title: '',
-    department: 'Management' as DepartmentName,
+    department: (profile?.department as DepartmentName) || 'Management',
     assignedTo: profile?.fullName || 'Team Member',
-    priority: 'High' as TaskPayload['priority'],
+    assignedToUid: profile?.uid,
+    assignedToRole: profile?.role,
+    priority: 'High',
     deadline: toIsoDate(new Date(Date.now() + 5 * 86400000)),
     description: '',
   });
@@ -273,6 +287,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
       compliance: pick(records.compliance_records),
       projects: pick(records.projects),
       suppliers: pick(records.suppliers),
+      socialPosts: pick(records.social_posts),
       customers: liveOnly ? customers.filter((c) => !c.isDemoData) : customers,
     };
   }, [records, customers, liveOnly]);
@@ -634,6 +649,42 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
   const unapprovedCompliance = scoped.compliance.filter((c) => c.status !== 'Approved');
   const unreadNotifs = notifications.filter((n) => !n.isRead);
 
+  const socialPostsStats = useMemo(() => {
+    const byManager: Record<string, { posts: number; reels: number; published: number; created: number }> = {};
+    let posts = 0;
+    let reels = 0;
+    let published = 0;
+    for (const item of scoped.socialPosts) {
+      const sp = item.payload as SocialPostPayload;
+      const fmt =
+        sp.contentFormat ||
+        ((sp.contentType || '').toLowerCase().includes('reel') ? 'Reel' : 'Post');
+      const mgr = (sp.assignedTo || 'Unassigned').trim();
+      const creator = (sp.createdByName || mgr).trim();
+      if (!byManager[mgr]) byManager[mgr] = { posts: 0, reels: 0, published: 0, created: 0 };
+      if (!byManager[creator]) byManager[creator] = { posts: 0, reels: 0, published: 0, created: 0 };
+      if (fmt === 'Reel') {
+        reels += 1;
+        byManager[mgr].reels += 1;
+      } else {
+        posts += 1;
+        byManager[mgr].posts += 1;
+      }
+      if (item.status === 'Published') {
+        published += 1;
+        byManager[mgr].published += 1;
+      }
+      byManager[creator].created += 1;
+    }
+    return {
+      total: scoped.socialPosts.length,
+      posts,
+      reels,
+      published,
+      byManager,
+    };
+  }, [scoped.socialPosts]);
+
   // Recent Orders filtered by Payment Status chip
   const displayedRecentOrders = useMemo(() => {
     return filteredOrders.filter((o) => {
@@ -642,13 +693,15 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
     });
   }, [filteredOrders, orderStatusFilter]);
 
-  // Tasks filtered by Due Soon / Overdue
+  // Tasks filtered by My Tasks / Due Soon / Overdue
   const displayedTasks = useMemo(() => {
     const todayIso = toIsoDate(new Date());
     const in7Iso = toIsoDate(new Date(Date.now() + 7 * 86400000));
     return [...openTasks]
       .filter((t) => {
-        const deadline = (t.payload as TaskPayload).deadline || '';
+        const tp = t.payload as TaskPayload;
+        const deadline = tp.deadline || '';
+        if (taskFilter === 'mine') return isTaskAssignedToUser(tp, profile);
         if (taskFilter === 'overdue') return Boolean(deadline) && deadline < todayIso;
         if (taskFilter === 'due7') return Boolean(deadline) && deadline >= todayIso && deadline <= in7Iso;
         return true;
@@ -658,15 +711,12 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
           (b.payload as TaskPayload).deadline || '9999-12-31'
         )
       );
-  }, [openTasks, taskFilter]);
+  }, [openTasks, taskFilter, profile]);
 
-  const assigneeOptions = useMemo(() => {
-    const names = new Set<string>();
-    records.employees.forEach((e) => e.title && names.add(e.title));
-    usersList.forEach((u) => u.fullName && names.add(u.fullName));
-    if (profile?.fullName) names.add(profile.fullName);
-    return Array.from(names);
-  }, [records.employees, usersList, profile]);
+  const teamRoster = useMemo(
+    () => buildTeamRoster(usersList, records.employees, profile),
+    [usersList, records.employees, profile]
+  );
 
   const activeFiltersCount =
     (channelFilter !== 'All' ? 1 : 0) +
@@ -780,11 +830,15 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
           setQuickSaving(false);
           return;
         }
+        const matchedMember = teamRoster.find((m) => m.name === taskForm.assignedTo);
         const payload: TaskPayload = {
           description: taskForm.description.trim() || 'Logged from Executive Business Overview',
           department: taskForm.department,
           assignedTo: taskForm.assignedTo,
+          assignedToUid: taskForm.assignedToUid || matchedMember?.uid,
+          assignedToRole: taskForm.assignedToRole || matchedMember?.role,
           createdBy: profile?.fullName || profile?.email || 'Executive',
+          createdByUid: firebaseUser?.uid || profile?.uid,
           projectId: launchProjectRecord?.id || 'inhire-uk-launch-2026-2027',
           priority: taskForm.priority,
           startDate: toIsoDate(new Date()),
@@ -802,6 +856,18 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
           payload as unknown as Record<string, unknown>,
           false
         );
+        const isSelf =
+          (payload.assignedToUid && payload.assignedToUid === profile?.uid) ||
+          payload.assignedTo.trim().toLowerCase() === (profile?.fullName || '').trim().toLowerCase();
+        if (!isSelf) {
+          await pushNotification({
+            title: `Task Assigned: ${taskForm.title.trim()}`,
+            message: `${profile?.fullName || 'Super Admin'} assigned a ${payload.department} task to ${payload.assignedTo} (due ${formatUKDate(payload.deadline)}).`,
+            type: 'Task Assignment',
+            department: payload.department,
+            linkModule: 'team-tasks',
+          });
+        }
       }
       setQuickModalOpen(false);
       setOrderForm((prev) => ({
@@ -854,6 +920,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
             launchProgressPct: computedLaunchProgress,
             researchOpportunities: researchChartData.slice(0, 6),
             suppliersCount: scoped.suppliers.length,
+            socialMediaDeliverables: socialPostsStats,
           },
         }),
       });
@@ -984,12 +1051,15 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
             type="button"
             onClick={() => {
               setQuickError(null);
+              if (!canAccessModule('orders') && !canAccessModule('finance')) {
+                setQuickTab('task');
+              }
               setQuickModalOpen(true);
             }}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#176B68]/30 bg-[#176B68]/5 rounded-md text-xs font-medium text-[#176B68] hover:bg-[#176B68]/10 transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Quick Log</span>
+            <span>{canAccessModule('orders') ? 'Quick Log' : 'Add My Task'}</span>
           </button>
           <button
             type="button"
@@ -1410,6 +1480,25 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
                 </div>
                 <span className="font-mono font-semibold text-sm text-[#14263D] tabular-nums">
                   {openTasks.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const el = document.getElementById('social-task-tracker');
+                  el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
+                className="w-full py-3 flex items-center justify-between gap-2 text-left hover:bg-[#F7F8FA] transition-colors px-1 rounded"
+              >
+                <div>
+                  <div className="font-medium text-[#14263D]">Social Posts &amp; Reels</div>
+                  <div className="text-slate-500">
+                    {socialPostsStats.posts} Posts · {socialPostsStats.reels} Reels ({socialPostsStats.published} Pub)
+                  </div>
+                </div>
+                <span className="font-mono font-semibold text-sm text-[#176B68] tabular-nums">
+                  {socialPostsStats.total}
                 </span>
               </button>
             </div>
@@ -1867,6 +1956,17 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
         </div>
       </div>
 
+      {/* Asana-Style Social Media Posts & Reels Task Tracker */}
+      <div id="social-task-tracker">
+        <SocialTaskTracker
+          dateStart={dateBounds.start}
+          dateEnd={dateBounds.end}
+          filterByDate={preset !== 'All Time'}
+          liveOnly={liveOnly}
+          onOpenStudio={() => onNavigate('social')}
+        />
+      </div>
+
       {/* Live Operational Widgets Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         {/* Recent Orders with Live Status Filter & Click-to-Inspect Margin */}
@@ -1995,9 +2095,22 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
                 className="text-[11px] border border-[#E5E8EE] rounded px-1.5 py-0.5 bg-[#F7F8FA] text-[#14263D]"
               >
                 <option value="all">All Open</option>
+                <option value="mine">My Tasks</option>
                 <option value="due7">Due 7d</option>
                 <option value="overdue">Overdue</option>
               </select>
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickError(null);
+                  setQuickTab('task');
+                  setQuickModalOpen(true);
+                }}
+                className="text-xs font-medium text-[#14263D] hover:text-[#176B68] inline-flex items-center gap-0.5 whitespace-nowrap"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Task</span>
+              </button>
               <button
                 type="button"
                 onClick={() => onNavigate('team-tasks')}
@@ -2069,10 +2182,10 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
         <div className="flex gap-2 mb-5 pb-3 border-b border-[#E5E8EE]">
           {(
             [
-              ['order', 'Log Order'],
-              ['transaction', 'Post Ledger Entry'],
-              ['task', 'Assign Task'],
-            ] as const
+              ...(canAccessModule('orders') ? ([['order', 'Log Order']] as const) : []),
+              ...(canAccessModule('finance') ? ([['transaction', 'Post Ledger Entry']] as const) : []),
+              ['task', effectiveRole === 'Super Admin' || effectiveRole === 'Business Manager' ? 'Assign Team Task' : 'Add My Task'] as const,
+            ]
           ).map(([tabKey, label]) => (
             <button
               key={tabKey}
@@ -2302,18 +2415,54 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
                 </select>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Assigned To</label>
-                <input
-                  list="dashboard-task-assignees"
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block font-medium text-slate-700">Assigned Team Member</label>
+                  {profile?.fullName && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTaskForm((prev) => ({
+                          ...prev,
+                          assignedTo: profile.fullName,
+                          assignedToUid: profile.uid,
+                          assignedToRole: profile.role,
+                          department: (DEPARTMENTS as string[]).includes(profile.department)
+                            ? profile.department
+                            : prev.department,
+                        }))
+                      }
+                      className="text-[11px] font-medium text-[#176B68] hover:underline"
+                    >
+                      Myself
+                    </button>
+                  )}
+                </div>
+                <select
                   value={taskForm.assignedTo}
-                  onChange={(e) => setTaskForm({ ...taskForm, assignedTo: e.target.value })}
-                  className="w-full px-3 py-2 border border-[#E5E8EE] rounded-md"
-                />
-                <datalist id="dashboard-task-assignees">
-                  {assigneeOptions.map((name) => (
-                    <option key={name} value={name} />
+                  onChange={(e) => {
+                    const chosen = teamRoster.find((m) => m.name === e.target.value);
+                    setTaskForm((prev) => ({
+                      ...prev,
+                      assignedTo: e.target.value,
+                      assignedToUid: chosen?.uid,
+                      assignedToRole: chosen?.role,
+                      department:
+                        chosen && (DEPARTMENTS as string[]).includes(String(chosen.department))
+                          ? (chosen.department as DepartmentName)
+                          : prev.department,
+                    }));
+                  }}
+                  className="w-full px-3 py-2 border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
+                >
+                  {teamRoster.map((m) => (
+                    <option key={m.uid || m.name} value={m.name}>
+                      {m.name} — {m.role} ({m.department})
+                    </option>
                   ))}
-                </datalist>
+                  {!teamRoster.some((m) => m.name === taskForm.assignedTo) && taskForm.assignedTo && (
+                    <option value={taskForm.assignedTo}>{taskForm.assignedTo}</option>
+                  )}
+                </select>
               </div>
               <div>
                 <label className="block font-medium text-slate-700 mb-1">Priority</label>
@@ -2335,6 +2484,16 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
                   value={taskForm.deadline}
                   onChange={(e) => setTaskForm({ ...taskForm, deadline: e.target.value })}
                   className="w-full px-3 py-2 border border-[#E5E8EE] rounded-md font-mono"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-medium text-slate-700 mb-1">Task Brief / Notes</label>
+                <textarea
+                  rows={2}
+                  value={taskForm.description}
+                  onChange={(e) => setTaskForm({ ...taskForm, description: e.target.value })}
+                  placeholder="Optional instructions or deliverables..."
+                  className="w-full px-3 py-2 border border-[#E5E8EE] rounded-md"
                 />
               </div>
             </div>
