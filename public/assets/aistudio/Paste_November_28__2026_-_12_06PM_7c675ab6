@@ -1,0 +1,1733 @@
+# INHIRE PRODUCTS – COMPLETE BUSINESS COMMAND CENTRE
+## Master Development Prompt
+
+Build a fully functional, enterprise-quality E-commerce Business Management CRM/ERP platform named **INHIRE PRODUCTS – Business Command Centre**.
+
+This must be a complete business operating system, not simply a dashboard UI or static admin template.
+
+The platform will manage a UK-based premium health, wellness and fitness e-commerce business, including product research, Amazon UK selling, suppliers, manufacturing, product development, packaging, inventory, finance, marketing, website, social media, customers, employees, projects and AI automation.
+
+The system must support business owners, managers, researchers, marketing employees, finance staff, procurement teams and other team members through one central dashboard.
+
+---
+
+# 1. BRAND IDENTITY AND DESIGN SYSTEM
+
+Brand: INHIRE PRODUCTS
+
+Tagline: Elevate Your Everyday Wellness.
+
+Brand positioning:
+- Premium UK wellness and health products.
+- Modern, science-led and trustworthy.
+- High-quality private-label products.
+- Professional e-commerce operations.
+
+### Brand colours
+
+Use these exact colours:
+
+- Midnight Navy: #14263D
+- Champagne Gold: #C6A66B
+- Warm Ivory: #F5F1E8
+- Deep Teal: #176B68
+- White: #FFFFFF
+- Main background: #F7F8FA
+
+### Design requirements
+
+Create a sophisticated, premium SaaS dashboard.
+
+- Modern enterprise CRM interface.
+- Professional sidebar navigation.
+- Collapsible sidebar.
+- Top navigation with global search.
+- Notification centre.
+- User profile and settings.
+- Elegant data tables.
+- Interactive charts and graphs.
+- Professional forms and modal windows.
+- Responsive desktop, tablet and mobile layouts.
+- Consistent typography and spacing.
+- Subtle transitions and animations.
+- Premium dark navy and champagne gold visual accents.
+
+Avoid an overly colourful interface, excessive gradients, unnecessary animations and generic template designs.
+
+Use realistic data visualisations and clear business information hierarchy.
+
+---
+
+# 2. MAIN DASHBOARD – BUSINESS OVERVIEW
+
+Create a central executive dashboard providing a complete overview of the business.
+
+### KPI cards
+
+Display:
+
+1. Total Revenue
+2. Net Profit
+3. Gross Profit
+4. Total Expenses
+5. Total Orders
+6. Products Sold
+7. Average Order Value
+8. Inventory Value
+9. Advertising Spend
+10. Return on Advertising Spend (ROAS)
+11. Conversion Rate
+12. Customer Acquisition Cost (CAC)
+
+### Dashboard charts
+
+Create interactive charts for:
+
+- Monthly revenue.
+- Monthly profit and expenses.
+- Sales by product.
+- Sales by platform.
+- Amazon versus Shopify revenue.
+- Advertising performance.
+- Product demand trends.
+- Inventory performance.
+- Monthly order growth.
+- Customer acquisition and retention.
+
+### Dashboard widgets
+
+- Recent orders.
+- Pending supplier quotations.
+- Products awaiting approval.
+- Low-stock alerts.
+- Upcoming purchase orders.
+- Marketing campaigns in progress.
+- Team tasks.
+- Pending approvals.
+- Important business notifications.
+- Upcoming deadlines.
+- AI-generated business insights.
+
+Allow date filtering: Today, 7 Days, 30 Days, 90 Days, This Month, This Year and Custom Range.
+
+All dashboard figures must come from real database records, not hardcoded numbers.
+
+---
+
+# 3. PRODUCT RESEARCH AND OPPORTUNITY MANAGEMENT
+
+Create a complete Product Research Management System.
+
+This is one of the most important modules.
+
+### Product discovery
+
+Allow the research team to add and evaluate potential products.
+
+Product categories:
+
+- Multivitamin Gummies
+- Magnesium Gummies
+- Vitamin D3 Gummies
+- Vitamin B12 Gummies
+- Collagen Gummies
+- Vitamin C
+- Electrolytes
+- Creatine
+- Protein Products
+- Fitness Accessories
+- Other Wellness Products
+
+### Product research database
+
+Each product must have:
+
+- Product name.
+- Category.
+- Product description.
+- Target audience.
+- Product format.
+- Country of demand.
+- UK market demand.
+- Estimated monthly sales.
+- Estimated annual sales.
+- Search volume.
+- Keyword difficulty.
+- Market growth.
+- Selling price.
+- Estimated manufacturing cost.
+- Estimated landed cost.
+- Competitor count.
+- Competition level.
+- Customer review analysis.
+- Potential profit margin.
+- Product differentiation opportunities.
+- Research source and date.
+- Researcher responsible.
+- Supporting documents.
+- Research status.
+
+### Product opportunity scoring
+
+Create an automated product scoring system based on:
+
+- Market demand.
+- Competition.
+- Profit potential.
+- Customer reviews.
+- Supplier availability.
+- Manufacturing costs.
+- Regulatory complexity.
+- Brand differentiation.
+- Repeat-purchase potential.
+
+Calculate a score out of 100.
+
+Classify opportunities:
+
+- Excellent Opportunity.
+- High Potential.
+- Needs Further Research.
+- High Risk.
+- Not Recommended.
+
+Make the scoring criteria configurable.
+
+### Product research tools
+
+Create:
+- Product comparison.
+- Product idea pipeline.
+- Product research notes.
+- Competitor product comparison.
+- Keyword research.
+- Historical pricing.
+- Demand tracking.
+- Product opportunity reports.
+- Research approval workflow.
+
+Allow employees to submit researched products for management approval.
+
+AI Product Research Agent should generate research reports and identify potential opportunities using connected research sources.
+
+Never present estimates as verified marketplace sales.
+
+---
+
+# 4. AMAZON UK COMPETITOR RESEARCH
+
+Build a dedicated Amazon Competitor Intelligence module.
+
+### Competitor database
+
+Store:
+
+- Competitor brand.
+- Company name.
+- Amazon storefront URL.
+- Product ASIN.
+- Product title.
+- Product category.
+- Product image.
+- Selling price.
+- Discounted price.
+- Rating.
+- Review count.
+- Estimated monthly sales.
+- Estimated monthly revenue.
+- Best Sellers Rank.
+- Product variations.
+- Main keywords.
+- Listing quality.
+- A+ Content.
+- Packaging information.
+- Product advantages.
+- Product weaknesses.
+- Competitor website.
+- Social media links.
+
+### Competitor tracking
+
+Allow users to:
+
+- Add competitors manually.
+- Import competitor research using CSV.
+- Compare competing products.
+- Track price changes.
+- Track rating and review changes.
+- Identify new competitors.
+- Analyse negative customer reviews.
+- Identify product improvement opportunities.
+- Compare product images and packaging.
+- Track keyword opportunities.
+
+### Competitor reports
+
+Generate reports showing:
+
+- Top competing brands.
+- Highest-rated products.
+- Competitive pricing.
+- Product positioning.
+- Customer complaints.
+- Market gaps.
+- Opportunities for INHIRE.
+
+Include WeightWorld, Vitabiotics, Holland & Barrett, Myprotein, Bulk, Applied Nutrition, The Protein Works and Nutrigums as initial research records where appropriate.
+
+These should be research records, not fabricated live competitor metrics.
+
+---
+
+# 5. SUPPLIER AND MANUFACTURER MANAGEMENT
+
+Create a complete Supplier CRM.
+
+### Supplier directory
+
+Manage manufacturers and suppliers from:
+
+- United Kingdom.
+- Germany.
+- Poland.
+- Latvia.
+- Belgium.
+- United States.
+- China.
+- Other countries.
+
+### Supplier profile
+
+Each supplier should have:
+
+- Supplier name.
+- Company name.
+- Country.
+- Address.
+- Contact person.
+- Email.
+- Telephone.
+- Website.
+- Product categories.
+- Manufacturing capabilities.
+- Minimum order quantity (MOQ).
+- Production lead time.
+- Sample cost.
+- Manufacturing price.
+- Packaging services.
+- Certifications.
+- GMP documentation.
+- HACCP documentation.
+- BRCGS documentation.
+- Quality assurance information.
+- Certificate of Analysis (CoA).
+- Product testing documents.
+- Supplier notes.
+- Attachments.
+- Supplier rating.
+- Relationship status.
+
+### Supplier pipeline
+
+Statuses:
+
+- New Lead.
+- Researching.
+- Contacted.
+- Awaiting Response.
+- Quotation Received.
+- Sample Requested.
+- Sample Received.
+- Quality Review.
+- Negotiation.
+- Approved.
+- Rejected.
+
+### Supplier quotation comparison
+
+Create a comparison tool.
+
+Compare supplier quotations for:
+
+- 500 units.
+- 1,000 units.
+- 3,000 units.
+- 5,000 units.
+
+Compare manufacturing price, packaging, shipping, testing, MOQ, delivery time and total landed cost.
+
+Allow management to select the preferred supplier.
+
+### Supplier communication
+
+- Log emails and calls.
+- Record meetings.
+- Store quotations.
+- Create follow-up reminders.
+- Assign supplier managers.
+- Track outstanding documents.
+- Maintain supplier history.
+
+Include initial research leads:
+- British VitaTech.
+- Chalice Supplements.
+- SupLab.
+- Aptiekas Produkcija.
+- CeeBe Health and Nutrition.
+
+All supplier details and certifications must be independently verified before approval.
+
+---
+
+# 6. PRODUCT DEVELOPMENT AND MANUFACTURING
+
+Create a complete Product Development module.
+
+### Product development stages
+
+1. Product idea.
+2. Market research.
+3. Supplier selection.
+4. Sample request.
+5. Sample received.
+6. Ingredient review.
+7. Formula review.
+8. Quality testing.
+9. Packaging development.
+10. Label design.
+11. Compliance approval.
+12. Production approval.
+13. Manufacturing.
+14. Quality inspection.
+15. Ready for dispatch.
+16. Received into inventory.
+
+### Product specifications
+
+Maintain:
+
+- Product name.
+- SKU.
+- Barcode / GTIN.
+- Ingredients.
+- Ingredient quantities.
+- Formula version.
+- Flavour.
+- Serving size.
+- Product weight.
+- Bottle size.
+- Shelf life.
+- Storage requirements.
+- Allergen information.
+- Manufacturing country.
+- Supplier.
+- Batch number.
+- Testing records.
+- Expiry date.
+- Production status.
+
+### Quality control
+
+Create quality inspection records.
+
+Track:
+- Sample approval.
+- Ingredient verification.
+- Microbiological testing.
+- Heavy metal testing.
+- Stability testing.
+- Packaging quality.
+- Batch inspection.
+- Final approval.
+
+No product should become available for sale until the required human compliance and quality approvals are completed.
+
+---
+
+# 7. PACKAGING AND BRAND DESIGN MANAGEMENT
+
+Create a dedicated Packaging Studio Management module.
+
+### Packaging projects
+
+Manage:
+
+- Bottle designs.
+- Product labels.
+- Outer packaging boxes.
+- Shipping packaging.
+- Product inserts.
+- Brand guidelines.
+- Product photography.
+- Amazon listing images.
+- Lifestyle images.
+- Packaging mockups.
+
+### Packaging specifications
+
+Store:
+
+- Product SKU.
+- Packaging type.
+- Material.
+- Bottle colour.
+- Bottle dimensions.
+- Capacity.
+- Closure type.
+- Tamper-evident seal.
+- Label material.
+- Printing specifications.
+- Packaging supplier.
+- Unit cost.
+- MOQ.
+- Artwork files.
+- Design revisions.
+- Approval status.
+
+Support PET, HDPE, amber PET, glass containers and refill packaging.
+
+### INHIRE design system
+
+Use:
+
+- Midnight Navy.
+- Champagne Gold.
+- Warm Ivory.
+- Deep Teal.
+
+Allow individual product accent colours.
+
+### Design approval
+
+Create a workflow:
+
+Designer → Brand Manager → Product Manager → Final Approval.
+
+Maintain version history and prevent unapproved artwork from being marked as production-ready.
+
+---
+
+# 8. AMAZON SELLER CENTRAL MANAGEMENT
+
+Create a central Amazon UK management module.
+
+### Amazon account management
+
+- Seller account information.
+- Marketplace information.
+- Account health.
+- Product catalogue.
+- SKU management.
+- ASIN management.
+- Listing status.
+- FBA inventory.
+- FBM inventory.
+- Order management.
+- Returns.
+- Refunds.
+- Customer feedback.
+- Settlement reports.
+
+### Amazon product listing manager
+
+Create a listing workspace containing:
+
+- Product title.
+- Five bullet points.
+- Product description.
+- Backend search terms.
+- Primary image.
+- Secondary images.
+- Lifestyle images.
+- A+ Content.
+- Product specifications.
+- Category.
+- Price.
+- SKU.
+- ASIN.
+- Listing status.
+
+### Amazon SEO
+
+- Keyword research.
+- Search term database.
+- Competitor keyword comparison.
+- Keyword placement.
+- Listing optimisation.
+- Listing content history.
+- Keyword performance tracking.
+
+### Amazon advertising
+
+Manage:
+
+- Sponsored Products.
+- Sponsored Brands.
+- Sponsored Display, where eligible.
+- Campaign budgets.
+- Daily spend.
+- Impressions.
+- Clicks.
+- CPC.
+- CTR.
+- Conversion rate.
+- Advertising sales.
+- ACoS.
+- ROAS.
+
+Create campaign performance reports and budget recommendations.
+
+### Amazon integration
+
+Integrate Amazon Seller Central through authorised Amazon SP-API connections.
+
+Support:
+- Product catalogue synchronisation.
+- Inventory synchronisation.
+- Order synchronisation.
+- Pricing data.
+- Settlement and financial reports.
+- Advertising API integration where available.
+
+Display connection status, last synchronisation time and API errors.
+
+Never use fabricated live Amazon data when an API connection is unavailable.
+
+---
+
+# 9. WEBSITE AND E-COMMERCE MANAGEMENT
+
+Create a Website Management module for the official INHIRE website.
+
+### Website management
+
+- Website information.
+- Domain information.
+- Shopify connection.
+- Website performance.
+- Product catalogue.
+- Website orders.
+- Customer database.
+- Discounts.
+- Bundles.
+- Subscriptions.
+- Payment status.
+- Shipping.
+- Returns.
+- Abandoned carts.
+
+### Product management
+
+Manage all product details centrally.
+
+Allow approved product information to be synchronised with connected sales channels.
+
+### SEO management
+
+- Keyword research.
+- Product SEO.
+- Category SEO.
+- Blog management.
+- Meta titles.
+- Meta descriptions.
+- URL slugs.
+- Internal linking.
+- Schema information.
+- Image alt text.
+- Google Search Console performance.
+- Organic traffic.
+- Keyword rankings.
+- Technical SEO issues.
+
+### Website analytics
+
+Display:
+- Visitors.
+- Sessions.
+- Conversion rate.
+- Sales.
+- Average order value.
+- Traffic sources.
+- Top landing pages.
+- Top-selling products.
+- Cart abandonment.
+
+Integrate Google Analytics 4 and Google Search Console where authorised.
+
+---
+
+# 10. SOCIAL MEDIA MANAGEMENT
+
+Create a central Social Media Management workspace.
+
+### Platforms
+
+- Instagram.
+- Facebook.
+- TikTok.
+- YouTube.
+- Pinterest.
+- LinkedIn.
+
+### Content calendar
+
+Create calendar views:
+
+- Daily.
+- Weekly.
+- Monthly.
+
+Manage:
+
+- Post ideas.
+- Captions.
+- Hashtags.
+- Creative images.
+- Reels.
+- Short videos.
+- Product promotions.
+- Educational content.
+- Brand stories.
+- Influencer content.
+- Campaigns.
+
+### Content workflow
+
+Idea → Assigned → Content Creation → Internal Review → Approved → Scheduled → Published.
+
+### Social analytics
+
+Track:
+
+- Followers.
+- Reach.
+- Impressions.
+- Engagement.
+- Video views.
+- Link clicks.
+- Website traffic.
+- Leads.
+- Sales attributed to campaigns.
+
+### Content library
+
+Upload and organise:
+
+- Product photography.
+- Videos.
+- Packaging visuals.
+- Logos.
+- Brand assets.
+- Marketing designs.
+
+Support platform integrations where APIs permit. Otherwise, provide manual scheduling records and publishing links.
+
+---
+
+# 11. MARKETING AND ADVERTISING MANAGEMENT
+
+Create a complete marketing department dashboard.
+
+### Advertising channels
+
+- Amazon Ads.
+- Google Ads.
+- Meta Ads.
+- TikTok Ads.
+- YouTube Ads.
+
+### Campaign management
+
+Each campaign should contain:
+
+- Campaign name.
+- Platform.
+- Objective.
+- Target audience.
+- Location.
+- Daily budget.
+- Total budget.
+- Start date.
+- End date.
+- Assigned employee.
+- Creative assets.
+- Landing page.
+- Campaign status.
+
+### Performance metrics
+
+- Total advertising spend.
+- Revenue attributed.
+- ROAS.
+- ACoS.
+- CPC.
+- CPM.
+- CTR.
+- Conversions.
+- Cost per acquisition.
+- Campaign profitability.
+
+### Influencer management
+
+Maintain an influencer CRM:
+
+- Name.
+- Platform.
+- Profile URL.
+- Audience size.
+- Engagement rate.
+- Location.
+- Niche.
+- Contact information.
+- Collaboration type.
+- Agreed fee.
+- Discount code.
+- Affiliate link.
+- Campaign results.
+
+### Email marketing
+
+Manage:
+
+- Email campaigns.
+- Newsletter content.
+- Welcome sequences.
+- Abandoned-cart workflows.
+- Customer retention.
+- Repeat-purchase campaigns.
+- Subscription reminders.
+
+Ensure marketing consent and applicable UK privacy requirements are respected.
+
+---
+
+# 12. INVENTORY AND WAREHOUSE MANAGEMENT
+
+Create a real-time inventory management system.
+
+### Inventory records
+
+- Product.
+- SKU.
+- Barcode.
+- Available stock.
+- Reserved stock.
+- FBA stock.
+- Warehouse stock.
+- Incoming stock.
+- Damaged stock.
+- Batch number.
+- Expiry date.
+- Manufacturing date.
+- Unit cost.
+- Stock location.
+
+### Inventory alerts
+
+- Low stock.
+- Out of stock.
+- Near-expiry products.
+- Overstock.
+- Reorder recommendations.
+- Delayed supplier deliveries.
+
+### Stock management
+
+- Stock in.
+- Stock out.
+- Stock adjustment.
+- Transfers.
+- Purchase receipts.
+- Returns.
+- Damaged inventory.
+- Batch tracking.
+
+### Reorder calculations
+
+Calculate:
+
+Reorder Quantity = Forecast Demand During Lead Time + Safety Stock − Available Stock − Confirmed Incoming Stock.
+
+Allow managers to configure safety stock and lead-time assumptions.
+
+Never automatically place a purchase order without authorised approval.
+
+---
+
+# 13. PURCHASE ORDERS AND PROCUREMENT
+
+Create a procurement management system.
+
+Features:
+
+- Create purchase requisitions.
+- Supplier quotations.
+- Purchase order generation.
+- Purchase order approval.
+- Deposit tracking.
+- Balance payment tracking.
+- Delivery tracking.
+- Goods received.
+- Supplier invoice attachment.
+- Purchase order history.
+
+Purchase order statuses:
+
+Draft, Pending Approval, Approved, Sent to Supplier, Partially Received, Completed, Cancelled.
+
+Support PDF purchase order generation.
+
+---
+
+# 14. FINANCE AND ACCOUNTING
+
+Create a complete financial management dashboard.
+
+### Financial categories
+
+- Sales Revenue.
+- Product Manufacturing.
+- Packaging.
+- Shipping.
+- Import Costs.
+- Amazon Fees.
+- FBA Fees.
+- Advertising.
+- Website Costs.
+- Staff Salaries.
+- Software Subscriptions.
+- Professional Services.
+- Other Expenses.
+
+### Financial dashboard
+
+Show:
+
+- Total Revenue.
+- Cost of Goods Sold.
+- Gross Profit.
+- Operating Expenses.
+- Net Operating Profit.
+- Cash Flow.
+- Outstanding Payments.
+- Supplier Payables.
+- Customer Refunds.
+- Advertising Expenses.
+- Inventory Valuation.
+
+### Product profitability calculator
+
+Calculate:
+
+Revenue excluding VAT − Product Cost − Amazon Fees − Fulfilment Fees − Advertising − Shipping − Returns − Other Variable Costs.
+
+Show:
+- Contribution per unit.
+- Contribution margin.
+- Break-even sales volume.
+- Profit by SKU.
+- Profit by channel.
+
+Allow VAT assumptions and product-specific VAT treatment to be configured and verified.
+
+Do not assume every supplement has identical UK VAT treatment.
+
+### Financial reporting
+
+- Daily sales.
+- Weekly profit.
+- Monthly P&L.
+- Quarterly reports.
+- Annual reports.
+- Expense reports.
+- Supplier payment reports.
+- Platform settlement reconciliation.
+
+Support CSV and PDF exports.
+
+This module should assist management and reconciliation, not claim to replace regulated accounting software.
+
+---
+
+# 15. CUSTOMER RELATIONSHIP MANAGEMENT
+
+Create a dedicated Customer CRM.
+
+Customer profiles:
+
+- Name.
+- Email.
+- Telephone.
+- Billing address.
+- Shipping address.
+- Order history.
+- Total spending.
+- Average order value.
+- Customer lifetime value.
+- Last purchase.
+- Repeat purchases.
+- Refund history.
+- Support history.
+- Marketing consent.
+
+### Customer segmentation
+
+- New Customers.
+- Returning Customers.
+- VIP Customers.
+- High-Value Customers.
+- Inactive Customers.
+- Subscription Customers.
+
+### Customer support
+
+- Customer enquiries.
+- Support tickets.
+- Complaints.
+- Refund requests.
+- Order issues.
+- Product feedback.
+- Assigned support agent.
+- Priority.
+- Resolution status.
+
+Provide customer communication history and internal notes.
+
+---
+
+# 16. TEAM MANAGEMENT AND TASK MANAGEMENT
+
+This module is essential.
+
+Build a proper internal team workspace.
+
+### Employee management
+
+Each employee profile should contain:
+
+- Full name.
+- Email.
+- Position.
+- Department.
+- Profile image.
+- Joining date.
+- Reporting manager.
+- Role.
+- Assigned projects.
+- Active tasks.
+- Completed tasks.
+- Performance information.
+
+### Departments
+
+1. Management.
+2. Product Research.
+3. Supplier & Procurement.
+4. Product Development.
+5. Packaging & Design.
+6. Amazon Operations.
+7. Website & SEO.
+8. Marketing.
+9. Social Media.
+10. Finance & Accounts.
+11. Inventory & Logistics.
+12. Customer Support.
+
+### Task management
+
+Every task must have:
+
+- Task title.
+- Detailed description.
+- Department.
+- Assigned employee.
+- Created by.
+- Priority.
+- Start date.
+- Deadline.
+- Status.
+- Attachments.
+- Comments.
+- Checklist.
+- Estimated time.
+- Actual time.
+- Completion notes.
+
+Task statuses:
+
+- To Do.
+- In Progress.
+- Under Review.
+- Blocked.
+- Completed.
+- Cancelled.
+
+### Task views
+
+- Kanban Board.
+- List View.
+- Calendar.
+- My Tasks.
+- Department Tasks.
+- Overdue Tasks.
+- Completed Tasks.
+
+### Project management
+
+Allow managers to create projects with:
+
+- Project milestones.
+- Project budgets.
+- Assigned team members.
+- Task dependencies.
+- Deadlines.
+- Progress percentages.
+- Documents.
+- Activity history.
+
+### Team collaboration
+
+- Internal comments.
+- Task discussions.
+- Mentions.
+- Notifications.
+- File sharing.
+- Approval requests.
+
+Employees should only access the information permitted by their assigned roles.
+
+---
+
+# 17. DOCUMENT AND FILE MANAGEMENT
+
+Create a central document repository.
+
+Categories:
+
+- Supplier Agreements.
+- Supplier Quotations.
+- Manufacturing Contracts.
+- Product Formulations.
+- Testing Certificates.
+- Compliance Documents.
+- Product Labels.
+- Packaging Artwork.
+- Amazon Reports.
+- Financial Documents.
+- Marketing Assets.
+- Business Documents.
+
+Features:
+
+- Upload files.
+- Create folders.
+- Search documents.
+- Preview supported files.
+- Download.
+- Version history.
+- Expiry reminders.
+- Access permissions.
+- Link documents to suppliers, products and projects.
+
+Support PDF, DOCX, XLSX, CSV, PNG, JPG and other appropriate formats.
+
+---
+
+# 18. UK COMPLIANCE AND REGULATORY MANAGEMENT
+
+Build a dedicated compliance centre for the UK wellness and supplement business.
+
+Track:
+
+- Food business registration.
+- Food safety documentation.
+- HACCP records.
+- Ingredient compliance.
+- Allergen declarations.
+- Product label approvals.
+- Nutrition and health claims.
+- Product testing.
+- Batch traceability.
+- Product recalls.
+- Food-contact packaging compliance.
+- Supplier certifications.
+- Product liability insurance.
+- Import documentation.
+- Advertising compliance.
+- UK VAT review.
+
+Create compliance checklists per SKU.
+
+Each compliance record should include:
+
+- Requirement.
+- Applicable product.
+- Responsible person.
+- Supporting document.
+- Review date.
+- Expiry date where applicable.
+- Status.
+- Approval notes.
+
+Use statuses:
+
+Pending, Under Review, Approved, Rejected, Expired.
+
+Critical compliance approvals must require authorised human sign-off.
+
+AI must never independently approve formulations, safety, medical claims or regulatory compliance.
+
+---
+
+# 19. AI AGENTS AND AUTOMATION CENTRE
+
+Create a powerful AI Automation Centre.
+
+The AI system should assist every department.
+
+### AI agents
+
+**1. Product Research Agent**
+- Research new product opportunities.
+- Analyse market demand.
+- Identify product gaps.
+- Generate product comparison reports.
+
+**2. Competitor Research Agent**
+- Monitor competitor listings.
+- Compare prices.
+- Analyse reviews.
+- Identify competitor weaknesses.
+
+**3. Supplier Management Agent**
+- Organise supplier quotations.
+- Compare supplier costs.
+- Identify missing documents.
+- Draft supplier enquiries and follow-ups.
+
+**4. Amazon SEO Agent**
+- Research keywords.
+- Suggest listing improvements.
+- Analyse competitor keywords.
+- Generate listing optimisation reports.
+
+**5. Listing Content Agent**
+- Draft titles.
+- Write bullet points.
+- Create product descriptions.
+- Prepare backend keyword suggestions.
+
+**6. Advertising Agent**
+- Monitor advertising performance.
+- Identify inefficient campaigns.
+- Recommend budget changes.
+- Generate campaign reports.
+
+**7. Inventory Agent**
+- Monitor stock.
+- Calculate reorder quantities.
+- Predict potential stock shortages.
+- Generate purchase recommendations.
+
+**8. Marketing Agent**
+- Generate campaign ideas.
+- Create content calendars.
+- Draft social captions.
+- Suggest promotional strategies.
+
+**9. Customer Support Agent**
+- Classify customer enquiries.
+- Draft customer responses.
+- Identify urgent complaints.
+- Suggest appropriate resolutions.
+
+**10. Finance Reporting Agent**
+- Analyse revenue and expenses.
+- Generate profit reports.
+- Identify unusual costs.
+- Prepare management summaries.
+
+**11. Business Executive Agent**
+- Produce daily business summaries.
+- Highlight critical issues.
+- Track department performance.
+- Recommend management priorities.
+
+### AI interface
+
+Create a conversational AI assistant inside the dashboard.
+
+Users should be able to ask:
+
+- Which product should we research next?
+- Which supplier has the best quotation?
+- Which products are most profitable?
+- Which Amazon campaigns are losing money?
+- Which products need restocking?
+- What tasks are overdue?
+- What is our monthly profit?
+- Which competitor has reduced prices?
+- What should our marketing team do this week?
+
+AI answers must use actual connected business records and show the data date and source where available.
+
+### Automation workflows
+
+Create configurable automations:
+
+- Low inventory → Notify inventory manager.
+- Supplier quotation received → Notify procurement team.
+- Supplier certificate expiring → Create compliance task.
+- New product submitted → Notify product manager.
+- Product approval completed → Create listing preparation tasks.
+- New order → Update inventory.
+- New customer complaint → Create support ticket.
+- Task deadline approaching → Notify assigned employee.
+- Campaign performance declining → Create marketing review task.
+- Weekly report → Generate management summary.
+
+Require approval for sensitive or financially consequential actions.
+
+---
+
+# 20. REPORTING AND BUSINESS INTELLIGENCE
+
+Create a central reporting centre.
+
+Reports:
+
+- Business Performance.
+- Sales Performance.
+- Product Performance.
+- Product Research.
+- Competitor Analysis.
+- Supplier Performance.
+- Manufacturing Costs.
+- Inventory.
+- Amazon Sales.
+- Advertising.
+- Website Analytics.
+- Social Media.
+- Customer Retention.
+- Employee Performance.
+- Project Progress.
+- Financial Performance.
+- Compliance Status.
+
+Allow date filtering, custom reports, CSV export and PDF export.
+
+---
+
+# 21. NOTIFICATIONS AND APPROVAL SYSTEM
+
+Create a central notification centre.
+
+Notification types:
+
+- New task.
+- Task assignment.
+- Task deadline.
+- Overdue task.
+- Supplier response.
+- Purchase approval.
+- Product approval.
+- Compliance alert.
+- Low stock.
+- New order.
+- Customer complaint.
+- Campaign alert.
+- Project milestone.
+
+Create a central approvals inbox for management.
+
+All approval actions must be logged with user, timestamp, previous status and new status.
+
+---
+
+# 22. SETTINGS AND ACCESS CONTROL
+
+Create a comprehensive settings module.
+
+### User roles
+
+**Super Admin**
+- Full platform access.
+- All settings.
+- All departments.
+- All approvals.
+
+**Business Manager**
+- Business-wide access.
+- Department management.
+- Operational approvals.
+- Reports.
+
+**Product Research Manager**
+- Research and competitor modules.
+- Product research approvals.
+
+**Procurement Manager**
+- Suppliers.
+- Quotations.
+- Purchase orders.
+- Supplier communication.
+
+**Marketing Manager**
+- Campaigns.
+- Social media.
+- Website marketing.
+- Marketing reports.
+
+**Amazon Manager**
+- Amazon catalogue.
+- Listings.
+- Advertising.
+- Inventory.
+
+**Finance Manager**
+- Financial records.
+- Expenses.
+- Profitability.
+- Financial reports.
+
+**Employee**
+- Assigned tasks.
+- Permitted department records.
+- Team collaboration.
+
+Implement granular role-based access control, not merely hidden navigation links.
+
+---
+
+# 23. DATABASE AND TECHNICAL ARCHITECTURE
+
+Build using a production-ready architecture.
+
+Recommended stack:
+
+- Frontend: React + TypeScript.
+- UI: Tailwind CSS + professional component library.
+- Backend: Supabase.
+- Database: PostgreSQL.
+- Authentication: Supabase Auth.
+- Storage: Supabase Storage.
+- Charts: Recharts.
+- Automation: n8n or Make.
+- AI: OpenAI API or Google AI services.
+- E-commerce: Shopify integration.
+- Marketplace: Amazon SP-API.
+- Analytics: GA4 and Google Search Console.
+
+### Database entities
+
+Create properly related tables for:
+
+- Users.
+- Roles.
+- Permissions.
+- Departments.
+- Employees.
+- Products.
+- Product Categories.
+- Product Research.
+- Competitors.
+- Competitor Listings.
+- Suppliers.
+- Supplier Contacts.
+- Quotations.
+- Product Samples.
+- Manufacturing Batches.
+- Product Formulations.
+- Packaging Projects.
+- Purchase Orders.
+- Inventory.
+- Stock Movements.
+- Warehouses.
+- Amazon Listings.
+- Amazon Orders.
+- Shopify Orders.
+- Customers.
+- Marketing Campaigns.
+- Advertising Metrics.
+- Social Posts.
+- Influencers.
+- Financial Transactions.
+- Expenses.
+- Tasks.
+- Projects.
+- Documents.
+- Compliance Records.
+- Approvals.
+- Notifications.
+- AI Agent Logs.
+- Automation Workflows.
+
+Use foreign keys, appropriate indexes, timestamps, audit trails and validation constraints.
+
+### Security requirements
+
+- Secure authentication.
+- Role-based access control.
+- Row Level Security policies.
+- Secure file permissions.
+- Server-side API calls.
+- Secrets stored in server-side environment variables.
+- No exposed API keys.
+- Audit logging.
+- Input validation.
+- Rate limiting where appropriate.
+- Backup and recovery planning.
+
+---
+
+# 24. INTEGRATIONS
+
+Create a dedicated integration settings page.
+
+Prepare connections for:
+
+1. Amazon Seller Central.
+2. Amazon Ads.
+3. Shopify.
+4. Google Analytics 4.
+5. Google Search Console.
+6. Google Ads.
+7. Meta Business.
+8. TikTok Business.
+9. OpenAI API.
+10. Google AI.
+11. n8n.
+12. Make.
+13. Email service.
+
+Every integration should display:
+
+- Connected / Disconnected.
+- Last synchronisation.
+- Connection health.
+- Required permissions.
+- Error messages.
+- Sync controls.
+
+Use official authorised APIs and OAuth where supported.
+
+If an API is not connected, allow manual imports and clearly label data as manually entered.
+
+---
+
+# 25. INITIAL BUSINESS CONFIGURATION
+
+Preconfigure the platform for INHIRE PRODUCTS.
+
+Initial market: United Kingdom.
+
+Currency: GBP (£).
+
+Time zone: Europe/London.
+
+Date format: DD/MM/YYYY.
+
+Business type: E-commerce / Private Label / Wellness Products.
+
+Primary sales channel: Amazon UK FBA.
+
+Secondary sales channel: Shopify.
+
+Discovery channel: TikTok Shop.
+
+Social channels: Instagram and Facebook.
+
+### Initial product research pipeline
+
+Add these products as research opportunities:
+
+1. Adult Multivitamin Gummies.
+2. Magnesium Gummies.
+3. Vitamin D3 Gummies.
+4. Vitamin B12 Gummies.
+5. Collagen Gummies.
+6. Electrolyte Products.
+
+Do not automatically mark these products as approved or available for sale.
+
+### Initial supplier pipeline
+
+Add:
+
+- British VitaTech.
+- Chalice Supplements.
+- SupLab.
+- Aptiekas Produkcija.
+- CeeBe Health and Nutrition.
+
+Mark them as Research Leads pending verification.
+
+### Initial competitor database
+
+Add the competitor brands listed in the research module.
+
+### Initial launch project
+
+Create a project called:
+
+INHIRE PRODUCTS – UK E-commerce Launch 2026–2027.
+
+Create the following milestone groups:
+
+1. Product Research – Days 1–15.
+2. Supplier Selection – Days 16–30.
+3. Branding & Compliance – Days 31–45.
+4. Manufacturing & E-commerce – Days 46–60.
+5. Product Launch – Days 61–75.
+6. Optimisation & Expansion – Days 76–90.
+
+These are planning stages; managers must be able to edit dates and assignments.
+
+---
+
+# 26. FUNCTIONAL REQUIREMENTS – EXTREMELY IMPORTANT
+
+The application must be fully operational.
+
+Do not build a static dashboard with decorative buttons.
+
+Every module must have working functionality.
+
+Required behaviour:
+
+- Create, view, edit and delete authorised records.
+- Search and filter records.
+- Sort and paginate tables.
+- Upload and download documents.
+- Assign tasks to team members.
+- Change task statuses.
+- Track project progress.
+- Create approvals.
+- Send notifications.
+- Save all records to the database.
+- Maintain activity history.
+- Generate reports.
+- Export CSV and PDF.
+- Synchronise connected platforms.
+- Handle API failures gracefully.
+- Validate all forms.
+- Display loading, success and error states.
+- Persist data after refreshing or logging out.
+- Maintain secure user sessions.
+
+Use real database queries and mutations.
+
+Do not use localStorage as the primary database.
+
+Do not use fake API connections.
+
+Do not show successful synchronisation unless the integration actually succeeds.
+
+Do not invent sales, revenue, supplier quotations or advertising performance.
+
+If sample data is needed for development, clearly identify it as DEMO DATA and provide a way to remove it before production.
+
+---
+
+# 27. DEVELOPMENT PHASES
+
+Build the platform in the following order.
+
+**Phase 1 – Core CRM**
+- Authentication.
+- Dashboard.
+- Sidebar.
+- User roles.
+- Departments.
+- Employee management.
+- Task management.
+- Project management.
+- Notifications.
+
+**Phase 2 – Business Operations**
+- Product research.
+- Competitor research.
+- Supplier CRM.
+- Quotations.
+- Product development.
+- Packaging.
+- Compliance.
+
+**Phase 3 – E-commerce Operations**
+- Amazon management.
+- Shopify management.
+- Product listings.
+- Orders.
+- Inventory.
+- Procurement.
+- Customers.
+
+**Phase 4 – Growth**
+- Marketing.
+- Advertising.
+- Social media.
+- SEO.
+- Influencer management.
+- Analytics.
+
+**Phase 5 – Finance and AI**
+- Financial management.
+- Profit calculators.
+- Reports.
+- AI agents.
+- Automation centre.
+- Business intelligence.
+
+**Phase 6 – Testing and Deployment**
+- Test every module.
+- Test all database operations.
+- Test permissions.
+- Test integrations.
+- Test mobile responsiveness.
+- Fix all errors.
+- Verify persistence.
+- Verify workflows.
+- Prepare production deployment.
+
+---
+
+# 28. FINAL DELIVERY EXPECTATIONS
+
+Deliver a premium, production-ready business management platform.
+
+The final result must include:
+
+1. Complete executive dashboard.
+2. Functional navigation.
+3. All 12+ business management modules.
+4. Working database.
+5. Secure user authentication.
+6. Employee and team management.
+7. Product research system.
+8. Supplier CRM.
+9. Amazon competitor intelligence.
+10. Packaging management.
+11. Marketing and social media management.
+12. Website and Amazon operations.
+13. Inventory and procurement.
+14. Financial reporting.
+15. AI agent workspace.
+16. Automation centre.
+17. Notifications and approvals.
+18. UK compliance management.
+19. Document management.
+20. Complete responsive interface.
+
+**Most important instruction:**
+
+Build this as one integrated business operating system where every department works together.
+
+For example:
+
+Product Research → Product Approval → Supplier Selection → Sample Approval → Manufacturing → Packaging → Compliance → Inventory → Amazon Listing → Marketing → Sales → Finance → Reporting.
+
+The business owner must be able to monitor the entire operation from one dashboard, while every employee can log in, see their responsibilities, complete tasks, upload documents and report progress.
+
+Prioritise working functionality, data integrity, security and a premium professional design over unnecessary visual decoration.
+
+Do not stop after creating the homepage. Complete the actual database, business modules, workflows and working interactions.

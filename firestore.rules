@@ -1,0 +1,324 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerified() && request.auth.uid == uid;
+    }
+
+    function isBootstrapEmailAdmin() {
+      return isVerified() && request.auth.token.email in ['surreyoaklandscapes@gmail.com', 'abdul.cute33@gmail.com'];
+    }
+
+    function isAdmin() {
+      return isBootstrapEmailAdmin() ||
+        (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isTeamMember() {
+      return isAdmin() ||
+        (isVerified() && exists(/databases/$(database)/documents/users/$(request.auth.uid)));
+    }
+
+    function isValidUserAccount(data) {
+      return data.keys().hasAll(['uid', 'email', 'fullName', 'role', 'department', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'fullName', 'role', 'department', 'position', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.role in ['Super Admin', 'Business Manager', 'Product Research Manager', 'Procurement Manager', 'Marketing Manager', 'Amazon Manager', 'Finance Manager', 'Employee']
+        && data.department is string && data.department.size() >= 1 && data.department.size() <= 80
+        && (!('position' in data) || (data.position is string && data.position.size() <= 80))
+        && data.status in ['Active', 'Suspended']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminGrant(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() <= 200
+        && data.grantedBy is string && data.grantedBy.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWorkspaceRecord(data) {
+      return data.keys().hasAll(['workspaceId', 'ownerId', 'title', 'module', 'status', 'payload', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['workspaceId', 'ownerId', 'title', 'module', 'status', 'isDemoData', 'payload', 'createdAt', 'updatedAt'])
+        && data.workspaceId == 'inhire-uk'
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.module is string && data.module.size() >= 1 && data.module.size() <= 64
+        && data.status is string && data.status.size() >= 1 && data.status.size() <= 64
+        && (!('isDemoData' in data) || data.isDemoData is bool)
+        && data.payload is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidApprovalAudit(data) {
+      return data.keys().hasAll(['workspaceId', 'ownerId', 'title', 'entityType', 'entityId', 'department', 'requestedBy', 'previousStatus', 'requestedStatus', 'currentStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['workspaceId', 'ownerId', 'title', 'entityType', 'entityId', 'department', 'requestedBy', 'previousStatus', 'requestedStatus', 'currentStatus', 'decisionNote', 'decidedBy', 'createdAt', 'updatedAt'])
+        && data.workspaceId == 'inhire-uk'
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.entityType is string && data.entityType.size() >= 1 && data.entityType.size() <= 64
+        && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
+        && data.department is string && data.department.size() >= 1 && data.department.size() <= 80
+        && data.requestedBy is string && data.requestedBy.size() >= 1 && data.requestedBy.size() <= 120
+        && data.previousStatus is string && data.previousStatus.size() <= 64
+        && data.requestedStatus is string && data.requestedStatus.size() <= 64
+        && data.currentStatus in ['Pending', 'Approved', 'Rejected']
+        && (!('decisionNote' in data) || (data.decisionNote is string && data.decisionNote.size() <= 500))
+        && (!('decidedBy' in data) || (data.decidedBy is string && data.decidedBy.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomerRecord(data) {
+      return data.keys().hasAll(['workspaceId', 'ownerId', 'fullName', 'email', 'segment', 'totalOrders', 'totalSpendGbp', 'ltvGbp', 'marketingConsent', 'supportStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['workspaceId', 'ownerId', 'fullName', 'email', 'telephone', 'city', 'segment', 'totalOrders', 'totalSpendGbp', 'ltvGbp', 'marketingConsent', 'supportStatus', 'ticketSubject', 'ticketPriority', 'assignedAgent', 'notes', 'isDemoData', 'createdAt', 'updatedAt'])
+        && data.workspaceId == 'inhire-uk'
+        && isValidId(data.ownerId)
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() <= 200
+        && (!('telephone' in data) || (data.telephone is string && data.telephone.size() <= 40))
+        && (!('city' in data) || (data.city is string && data.city.size() <= 80))
+        && data.segment in ['New', 'Returning', 'VIP', 'High-Value', 'Inactive', 'Subscription']
+        && data.totalOrders is number
+        && data.totalSpendGbp is number
+        && data.ltvGbp is number
+        && data.marketingConsent is bool
+        && data.supportStatus in ['None', 'Open', 'In Progress', 'Resolved', 'Escalated']
+        && (!('ticketSubject' in data) || (data.ticketSubject is string && data.ticketSubject.size() <= 200))
+        && (!('ticketPriority' in data) || data.ticketPriority in ['Low', 'Medium', 'High', 'Urgent'])
+        && (!('assignedAgent' in data) || (data.assignedAgent is string && data.assignedAgent.size() <= 120))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && (!('isDemoData' in data) || data.isDemoData is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationItem(data) {
+      return data.keys().hasAll(['workspaceId', 'ownerId', 'title', 'message', 'type', 'department', 'isRead', 'createdAt'])
+        && data.keys().hasOnly(['workspaceId', 'ownerId', 'title', 'message', 'type', 'department', 'isRead', 'linkModule', 'createdAt'])
+        && data.workspaceId == 'inhire-uk'
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && data.type is string && data.type.size() >= 1 && data.type.size() <= 64
+        && data.department is string && data.department.size() >= 1 && data.department.size() <= 80
+        && data.isRead is bool
+        && (!('linkModule' in data) || (data.linkModule is string && data.linkModule.size() <= 64))
+        && data.createdAt is timestamp;
+    }
+
+    // Boot connection check document
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // PII-isolated Users collection
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrapEmailAdmin() || (isVerified() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(userId)
+        && isValidUserAccount(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().uid == request.auth.uid
+            && (isBootstrapEmailAdmin() || incoming().role == 'Employee')
+          )
+        );
+      allow update: if isValidId(userId)
+        && isValidUserAccount(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'department', 'position', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Admin Grants
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrapEmailAdmin();
+      allow create, update: if isValidId(userId) && isAdmin() && isValidAdminGrant(incoming());
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // PII-isolated Customers
+    match /customers/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || (isTeamMember() && existing().ownerId == request.auth.uid));
+      allow list: if isBootstrapEmailAdmin() || (isVerified() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(docId)
+        && isTeamMember()
+        && isValidCustomerRecord(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(docId)
+        && isValidCustomerRecord(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isTeamMember()
+            && existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['supportStatus', 'ticketSubject', 'ticketPriority', 'assignedAgent', 'notes', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(docId) && isAdmin();
+    }
+
+    // Central Approvals Inbox with terminal state locking
+    match /approvals/{docId} {
+      allow get: if isValidId(docId) && isTeamMember();
+      allow list: if isVerified() && resource.data.workspaceId == 'inhire-uk';
+      allow create: if isValidId(docId)
+        && isTeamMember()
+        && isValidApprovalAudit(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().currentStatus == 'Pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(docId)
+        && isValidApprovalAudit(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && (existing().currentStatus == 'Pending' || isBootstrapEmailAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['currentStatus', 'decisionNote', 'decidedBy', 'updatedAt']);
+      allow delete: if isValidId(docId) && isAdmin();
+    }
+
+    // Notifications
+    match /notifications/{docId} {
+      allow get: if isValidId(docId) && isTeamMember();
+      allow list: if isVerified() && resource.data.workspaceId == 'inhire-uk';
+      allow create: if isValidId(docId)
+        && isTeamMember()
+        && isValidNotificationItem(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(docId)
+        && isTeamMember()
+        && isValidNotificationItem(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+      allow delete: if isValidId(docId) && (isAdmin() || (isTeamMember() && existing().ownerId == request.auth.uid));
+    }
+
+    // Standard INHIRE Workspace Operational Collections
+    match /{collectionName}/{docId} {
+      allow get: if collectionName in [
+          'employees', 'product_research', 'competitors', 'suppliers', 'quotations',
+          'product_development', 'packaging_projects', 'amazon_listings', 'orders',
+          'inventory', 'purchase_orders', 'marketing_campaigns', 'social_posts',
+          'influencers', 'financial_transactions', 'projects', 'tasks', 'documents',
+          'compliance_records', 'integrations', 'automations', 'website_pages', 'ai_logs'
+        ]
+        && isValidId(docId)
+        && isTeamMember();
+
+      allow list: if collectionName in [
+          'employees', 'product_research', 'competitors', 'suppliers', 'quotations',
+          'product_development', 'packaging_projects', 'amazon_listings', 'orders',
+          'inventory', 'purchase_orders', 'marketing_campaigns', 'social_posts',
+          'influencers', 'financial_transactions', 'projects', 'tasks', 'documents',
+          'compliance_records', 'integrations', 'automations', 'website_pages', 'ai_logs'
+        ]
+        && isVerified()
+        && resource.data.workspaceId == 'inhire-uk';
+
+      allow create: if collectionName in [
+          'employees', 'product_research', 'competitors', 'suppliers', 'quotations',
+          'product_development', 'packaging_projects', 'amazon_listings', 'orders',
+          'inventory', 'purchase_orders', 'marketing_campaigns', 'social_posts',
+          'influencers', 'financial_transactions', 'projects', 'tasks', 'documents',
+          'compliance_records', 'integrations', 'automations', 'website_pages', 'ai_logs'
+        ]
+        && isValidId(docId)
+        && isTeamMember()
+        && isValidWorkspaceRecord(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (collectionName != 'compliance_records' || incoming().status != 'Approved' || isAdmin());
+
+      allow update: if collectionName in [
+          'employees', 'product_research', 'competitors', 'suppliers', 'quotations',
+          'product_development', 'packaging_projects', 'amazon_listings', 'orders',
+          'inventory', 'purchase_orders', 'marketing_campaigns', 'social_posts',
+          'influencers', 'financial_transactions', 'projects', 'tasks', 'documents',
+          'compliance_records', 'integrations', 'automations', 'website_pages', 'ai_logs'
+        ]
+        && isValidId(docId)
+        && isValidWorkspaceRecord(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (collectionName != 'compliance_records' || incoming().status != 'Approved' || isAdmin())
+        && (
+          isAdmin() ||
+          (
+            isTeamMember()
+            && (existing().ownerId == request.auth.uid || collectionName in ['tasks', 'projects', 'social_posts', 'product_research', 'documents'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'payload', 'updatedAt'])
+          )
+        );
+
+      allow delete: if collectionName in [
+          'employees', 'product_research', 'competitors', 'suppliers', 'quotations',
+          'product_development', 'packaging_projects', 'amazon_listings', 'orders',
+          'inventory', 'purchase_orders', 'marketing_campaigns', 'social_posts',
+          'influencers', 'financial_transactions', 'projects', 'tasks', 'documents',
+          'compliance_records', 'integrations', 'automations', 'website_pages', 'ai_logs'
+        ]
+        && isValidId(docId)
+        && (isAdmin() || (isTeamMember() && existing().ownerId == request.auth.uid));
+    }
+  }
+}

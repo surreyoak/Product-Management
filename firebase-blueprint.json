@@ -1,0 +1,242 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated platform user profile and RBAC role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": {
+          "type": "string",
+          "enum": [
+            "Super Admin",
+            "Business Manager",
+            "Product Research Manager",
+            "Procurement Manager",
+            "Marketing Manager",
+            "Amazon Manager",
+            "Finance Manager",
+            "Employee"
+          ]
+        },
+        "department": { "type": "string", "maxLength": 80 },
+        "position": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["Active", "Suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "fullName", "role", "department", "status", "createdAt", "updatedAt"]
+    },
+    "AdminGrant": {
+      "title": "AdminGrant",
+      "description": "Explicit Super Admin grant document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "WorkspaceRecord": {
+      "title": "WorkspaceRecord",
+      "description": "Standard operational record for INHIRE PRODUCTS business modules stored under typed collections.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["inhire-uk"] },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "module": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "status": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "isDemoData": { "type": "boolean" },
+        "payload": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "ownerId", "title", "module", "status", "payload", "createdAt", "updatedAt"]
+    },
+    "ApprovalAudit": {
+      "title": "ApprovalAudit",
+      "description": "Central management approval request with immutable audit history.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["inhire-uk"] },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "entityType": { "type": "string", "maxLength": 64 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "department": { "type": "string", "maxLength": 80 },
+        "requestedBy": { "type": "string", "maxLength": 120 },
+        "previousStatus": { "type": "string", "maxLength": 64 },
+        "requestedStatus": { "type": "string", "maxLength": 64 },
+        "currentStatus": { "type": "string", "enum": ["Pending", "Approved", "Rejected"] },
+        "decisionNote": { "type": "string", "maxLength": 500 },
+        "decidedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "ownerId", "title", "entityType", "entityId", "department", "requestedBy", "previousStatus", "requestedStatus", "currentStatus", "createdAt", "updatedAt"]
+    },
+    "CustomerRecord": {
+      "title": "CustomerRecord",
+      "description": "PII-protected customer CRM and support ticket record.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["inhire-uk"] },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 200 },
+        "telephone": { "type": "string", "maxLength": 40 },
+        "city": { "type": "string", "maxLength": 80 },
+        "segment": { "type": "string", "enum": ["New", "Returning", "VIP", "High-Value", "Inactive", "Subscription"] },
+        "totalOrders": { "type": "number" },
+        "totalSpendGbp": { "type": "number" },
+        "ltvGbp": { "type": "number" },
+        "marketingConsent": { "type": "boolean" },
+        "supportStatus": { "type": "string", "enum": ["None", "Open", "In Progress", "Resolved", "Escalated"] },
+        "ticketSubject": { "type": "string", "maxLength": 200 },
+        "ticketPriority": { "type": "string", "enum": ["Low", "Medium", "High", "Urgent"] },
+        "assignedAgent": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "isDemoData": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "ownerId", "fullName", "email", "segment", "totalOrders", "totalSpendGbp", "ltvGbp", "marketingConsent", "supportStatus", "createdAt", "updatedAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "Operational notification and alert item.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "enum": ["inhire-uk"] },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "type": { "type": "string", "maxLength": 64 },
+        "department": { "type": "string", "maxLength": 80 },
+        "isRead": { "type": "boolean" },
+        "linkModule": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "ownerId", "title", "message", "type", "department", "isRead", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Authenticated user profiles and RBAC roles."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Admin authorization markers."
+    },
+    "/employees/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Internal team members and department assignments."
+    },
+    "/product_research/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Product research ideas, scoring criteria, and opportunity evaluations."
+    },
+    "/competitors/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Amazon UK competitor intelligence records."
+    },
+    "/suppliers/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "UK & international supplement/packaging suppliers."
+    },
+    "/quotations/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Multi-tier supplier quotation comparisons."
+    },
+    "/product_development/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Formulation, sampling, and manufacturing QC pipeline."
+    },
+    "/packaging_projects/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Packaging studio specs, dielines, and approval workflow."
+    },
+    "/amazon_listings/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Amazon UK Seller Central listings and SEO workspace."
+    },
+    "/orders/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Amazon UK & Shopify website orders."
+    },
+    "/inventory/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Real-time warehouse & FBA inventory batches."
+    },
+    "/purchase_orders/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Procurement requisitions and purchase orders."
+    },
+    "/marketing_campaigns/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Paid ads, email sequences, and marketing campaigns."
+    },
+    "/social_posts/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Social media calendar & asset pipeline."
+    },
+    "/influencers/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Influencer CRM and affiliate tracking."
+    },
+    "/financial_transactions/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Revenue, COGS, fees, and operating expense ledger."
+    },
+    "/customers/{docId}": {
+      "schema": { "$ref": "#/entities/CustomerRecord" },
+      "description": "PII-isolated customer CRM and support tickets."
+    },
+    "/projects/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Launch projects and milestone groups."
+    },
+    "/tasks/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Departmental tasks, checklists, and deadlines."
+    },
+    "/documents/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Central document repository metadata."
+    },
+    "/compliance_records/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "UK supplement & food-safety regulatory compliance records."
+    },
+    "/approvals/{docId}": {
+      "schema": { "$ref": "#/entities/ApprovalAudit" },
+      "description": "Central management approval requests and audit trail."
+    },
+    "/notifications/{docId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "System notifications and department alerts."
+    },
+    "/integrations/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "External platform connection statuses and sync logs."
+    },
+    "/automations/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Configurable department automation workflows."
+    },
+    "/website_pages/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Shopify website SEO, blog, and analytics pages."
+    },
+    "/ai_logs/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "AI agent execution logs and management insights."
+    }
+  }
+}

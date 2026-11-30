@@ -1,0 +1,6 @@
+{
+  "name": "INHIRE PRODUCTS – Business Command Centre",
+  "description": "Enterprise E-commerce Business Management CRM & ERP for INHIRE PRODUCTS (UK Health, Wellness & Fitness).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
