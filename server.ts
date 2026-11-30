@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
@@ -121,14 +122,16 @@ async function requireFirebaseAuth(req: AuthedRequest, res: express.Response, ne
   }
 }
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
+function getGeminiClient(): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
     },
-  },
-});
+  });
+}
 
 const AGENT_SYSTEM_GUIDELINES: Record<string, string> = {
   'Product Research Agent':
@@ -225,6 +228,7 @@ app.post('/api/ai/agent', requireFirebaseAuth, async (req: AuthedRequest, res) =
       `User Request:\n${prompt.trim()}`,
     ].join('\n\n');
 
+    const ai = getGeminiClient();
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: fullContents,
@@ -250,8 +254,13 @@ app.post('/api/ai/agent', requireFirebaseAuth, async (req: AuthedRequest, res) =
 
 async function startServer() {
   const port = Number(process.env.PORT || 3000);
+  const distPath = path.resolve(__dirname, 'dist');
+  const hasBuiltDist = fs.existsSync(path.join(distPath, 'index.html'));
+  const runningTsSource = path.basename(__filename).endsWith('.ts');
+  const useViteDevMiddleware =
+    process.env.NODE_ENV !== 'production' && (runningTsSource || !hasBuiltDist);
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (useViteDevMiddleware) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -259,7 +268,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
