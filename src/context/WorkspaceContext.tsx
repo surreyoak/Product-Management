@@ -59,7 +59,8 @@ export type WorkspaceCollection =
   | 'integrations'
   | 'automations'
   | 'website_pages'
-  | 'ai_logs';
+  | 'ai_logs'
+  | 'daily_standups';
 
 const WORKSPACE_COLLECTIONS: WorkspaceCollection[] = [
   'employees',
@@ -85,6 +86,7 @@ const WORKSPACE_COLLECTIONS: WorkspaceCollection[] = [
   'automations',
   'website_pages',
   'ai_logs',
+  'daily_standups',
 ];
 
 interface WorkspaceContextValue {
@@ -175,6 +177,7 @@ const emptyRecords = (): Record<WorkspaceCollection, WorkspaceRecord<any>[]> => 
   automations: [],
   website_pages: [],
   ai_logs: [],
+  daily_standups: [],
 });
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);

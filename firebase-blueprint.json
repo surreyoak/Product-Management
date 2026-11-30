@@ -237,6 +237,10 @@
     "/ai_logs/{docId}": {
       "schema": { "$ref": "#/entities/WorkspaceRecord" },
       "description": "AI agent execution logs and management insights."
+    },
+    "/daily_standups/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Daily standup check-ins capturing yesterday's work, today's focus, and blockers across the team."
     }
   }
 }

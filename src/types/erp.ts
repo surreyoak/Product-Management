@@ -444,7 +444,7 @@ export interface TaskPayload {
   createdBy: string;
   createdByUid?: string;
   projectId: string;
-  priority: 'Low' | 'Medium' | 'High' | 'Urgent';
+  priority: 'Low' | 'Medium' | 'High' | 'Critical' | 'Urgent';
   startDate: string;
   deadline: string;
   estimatedHours: number;
@@ -473,4 +473,16 @@ export interface ProjectPayload {
   progressPct: number;
   assignedMembers: string[];
   milestones: ProjectMilestone[];
+}
+
+export interface DailyStandupPayload {
+  standupDate: string;
+  authorUid: string;
+  authorName: string;
+  authorRole: string;
+  department: DepartmentName | string;
+  yesterday: string;
+  todayFocus: string;
+  blockers?: string;
+  alignmentStatus: 'On Track' | 'At Risk' | 'Blocked';
 }

@@ -33,6 +33,7 @@ import {
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useAuth } from '../../context/AuthContext';
 import {
+  DailyStandupPayload,
   DEPARTMENTS,
   DepartmentName,
   FinancialTxPayload,
@@ -56,6 +57,7 @@ import { StatusText } from '../ui/StatusText';
 import { Modal } from '../ui/Modal';
 import { calculateReorderQuantity } from '../../lib/scoring';
 import { SocialPostPayload, SocialTaskTracker } from './SocialTaskTracker';
+import { DailyStandupSection } from './DailyStandupSection';
 import { buildTeamRoster, isTaskAssignedToUser } from '../../lib/teamRoster';
 
 type DatePreset = 'Today' | '7D' | '30D' | '90D' | 'This Month' | 'This Year' | 'All Time' | 'Custom';
@@ -718,6 +720,41 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
     [usersList, records.employees, profile]
   );
 
+  const todayStandupSummary = useMemo(() => {
+    const todayIso = toIsoDate(new Date());
+    const todayEntries = (records.daily_standups as WorkspaceRecord<DailyStandupPayload>[]).filter(
+      (s) => s.payload?.standupDate === todayIso
+    );
+    const checkedInNames = new Set(
+      todayEntries.map((s) => (s.payload?.authorName || '').trim().toLowerCase()).filter(Boolean)
+    );
+    const checkedInUids = new Set(
+      todayEntries.map((s) => s.payload?.authorUid).filter(Boolean)
+    );
+    const checkedIn = teamRoster.filter(
+      (m) =>
+        (m.uid && checkedInUids.has(m.uid)) ||
+        checkedInNames.has(m.name.trim().toLowerCase())
+    ).length;
+    const blockers = todayEntries.filter(
+      (s) => s.payload?.alignmentStatus !== 'On Track' || Boolean(s.payload?.blockers?.trim())
+    ).length;
+
+    return {
+      date: todayIso,
+      totalTeam: teamRoster.length,
+      checkedIn,
+      blockers,
+      highlights: todayEntries.slice(0, 6).map((s) => ({
+        name: s.payload?.authorName,
+        department: s.payload?.department,
+        status: s.payload?.alignmentStatus,
+        todayFocus: s.payload?.todayFocus,
+        blockers: s.payload?.blockers || '',
+      })),
+    };
+  }, [records.daily_standups, teamRoster]);
+
   const activeFiltersCount =
     (channelFilter !== 'All' ? 1 : 0) +
     (selectedProductFilter !== 'All' ? 1 : 0) +
@@ -921,6 +958,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
             researchOpportunities: researchChartData.slice(0, 6),
             suppliersCount: scoped.suppliers.length,
             socialMediaDeliverables: socialPostsStats,
+            dailyStandupToday: todayStandupSummary,
           },
         }),
       });
@@ -1501,6 +1539,31 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
                   {socialPostsStats.total}
                 </span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const el = document.getElementById('daily-standup');
+                  el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
+                className="w-full py-3 flex items-center justify-between gap-2 text-left hover:bg-[#F7F8FA] transition-colors px-1 rounded"
+              >
+                <div>
+                  <div className="font-medium text-[#14263D]">Daily Standup Check-ins</div>
+                  <div className="text-slate-500">
+                    {todayStandupSummary.blockers > 0
+                      ? `${todayStandupSummary.blockers} blocker / risk flagged today`
+                      : 'Yesterday & today team alignment'}
+                  </div>
+                </div>
+                <span
+                  className={`font-mono font-semibold text-sm tabular-nums ${
+                    todayStandupSummary.blockers > 0 ? 'text-amber-700' : 'text-[#176B68]'
+                  }`}
+                >
+                  {todayStandupSummary.checkedIn}/{todayStandupSummary.totalTeam}
+                </span>
+              </button>
             </div>
           </div>
 
@@ -1955,6 +2018,9 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
           </div>
         </div>
       </div>
+
+      {/* Daily Standup & Business-Wide Alignment */}
+      <DailyStandupSection />
 
       {/* Asana-Style Social Media Posts & Reels Task Tracker */}
       <div id="social-task-tracker">
@@ -2474,7 +2540,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
                   <option value="Low">Low</option>
                   <option value="Medium">Medium</option>
                   <option value="High">High</option>
-                  <option value="Urgent">Urgent</option>
+                  <option value="Critical">Critical</option>
                 </select>
               </div>
               <div>

@@ -7,7 +7,7 @@ export function StatusText({ status, isDemo }: { status: string; isDemo?: boolea
   let Icon = Clock;
 
   if (
-    ['approved', 'active', 'connected', 'healthy', 'completed', 'paid', 'published', 'verified', 'excellent opportunity'].some(
+    ['approved', 'active', 'connected', 'healthy', 'completed', 'paid', 'published', 'verified', 'excellent opportunity', 'on track'].some(
       (k) => s.includes(k)
     )
   ) {
@@ -21,7 +21,7 @@ export function StatusText({ status, isDemo }: { status: string; isDemo?: boolea
     toneClass = 'text-rose-700';
     Icon = XCircle;
   } else if (
-    ['pending', 'under review', 'low stock', 'overdue', 'warning', 'watch', 'reorder', 'open'].some((k) => s.includes(k))
+    ['pending', 'under review', 'low stock', 'overdue', 'warning', 'watch', 'reorder', 'open', 'at risk'].some((k) => s.includes(k))
   ) {
     toneClass = 'text-amber-700';
     Icon = AlertCircle;

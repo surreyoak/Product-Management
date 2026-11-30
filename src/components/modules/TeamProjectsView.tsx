@@ -1,8 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertOctagon,
+  ArrowDown,
+  ArrowUp,
   Calendar,
   Check,
   CheckSquare,
+  GripVertical,
+  Minus,
   Plus,
   Trash2,
   UserCheck,
@@ -29,9 +34,94 @@ import {
 } from '../../lib/teamRoster';
 import { ModuleHeader } from '../ui/ModuleHeader';
 import { Modal } from '../ui/Modal';
-import { StatusText } from '../ui/StatusText';
 
 const TASK_STATUSES = ['To Do', 'In Progress', 'Under Review', 'Blocked', 'Completed', 'Cancelled'];
+const TASK_PRIORITIES = ['Low', 'Medium', 'High', 'Critical'] as const;
+type TaskPriorityLevel = (typeof TASK_PRIORITIES)[number];
+
+const PRIORITY_WEIGHT: Record<TaskPriorityLevel, number> = {
+  Critical: 4,
+  High: 3,
+  Medium: 2,
+  Low: 1,
+};
+
+function normalizePriority(raw?: string): TaskPriorityLevel {
+  const val = (raw || '').trim().toLowerCase();
+  if (val === 'critical' || val === 'urgent') return 'Critical';
+  if (val === 'high') return 'High';
+  if (val === 'low') return 'Low';
+  return 'Medium';
+}
+
+const PRIORITY_STYLE: Record<
+  TaskPriorityLevel,
+  { box: string; Icon: React.ComponentType<{ className?: string }> }
+> = {
+  Critical: {
+    box: 'bg-rose-50 text-rose-800 border-rose-200',
+    Icon: AlertOctagon,
+  },
+  High: {
+    box: 'bg-amber-50 text-amber-800 border-amber-200',
+    Icon: ArrowUp,
+  },
+  Medium: {
+    box: 'bg-[#F5F1E8] text-[#14263D] border-[#C6A66B]/45',
+    Icon: Minus,
+  },
+  Low: {
+    box: 'bg-slate-50 text-slate-600 border-[#E5E8EE]',
+    Icon: ArrowDown,
+  },
+};
+
+function PriorityTag({
+  priority,
+  onChange,
+  ariaLabel,
+}: {
+  priority?: string;
+  onChange?: (next: TaskPriorityLevel) => void;
+  ariaLabel?: string;
+}) {
+  const level = normalizePriority(priority);
+  const { box, Icon } = PRIORITY_STYLE[level];
+
+  if (!onChange) {
+    return (
+      <span
+        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap ${box}`}
+      >
+        <Icon className="w-3 h-3 shrink-0" />
+        <span>{level}</span>
+      </span>
+    );
+  }
+
+  return (
+    <div
+      className={`relative inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors hover:brightness-95 ${box}`}
+      onClick={(e) => e.stopPropagation()}
+      title="Change task priority"
+    >
+      <Icon className="w-3 h-3 shrink-0 pointer-events-none" />
+      <span className="pointer-events-none">{level}</span>
+      <select
+        aria-label={ariaLabel || `Priority: ${level}`}
+        value={level}
+        onChange={(e) => onChange(e.target.value as TaskPriorityLevel)}
+        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+      >
+        {TASK_PRIORITIES.map((p) => (
+          <option key={p} value={p}>
+            {p}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
 
 function toIsoToday(offsetDays = 0): string {
   const d = new Date(Date.now() + offsetDays * 86400000);
@@ -59,6 +149,13 @@ export function TeamTasksView() {
   const [filterScope, setFilterScope] = useState<'all' | 'mine' | 'created' | 'overdue'>('all');
   const [deptFilter, setDeptFilter] = useState<string>('All');
   const [memberFilter, setMemberFilter] = useState<string>('All');
+  const [priorityFilter, setPriorityFilter] = useState<'All' | TaskPriorityLevel>('All');
+  const [sortBy, setSortBy] = useState<'priority' | 'deadline'>('priority');
+
+  const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
+  const [dragOverStatus, setDragOverStatus] = useState<string | null>(null);
+  const [optimisticStatuses, setOptimisticStatuses] = useState<Record<string, string>>({});
+  const [boardError, setBoardError] = useState<string | null>(null);
 
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<WorkspaceRecord<TaskPayload> | null>(null);
@@ -143,34 +240,69 @@ export function TeamTasksView() {
     });
   }, [teamRoster, records.tasks]);
 
+  const getEffectiveStatus = (t: WorkspaceRecord<TaskPayload>) =>
+    optimisticStatuses[t.id] ?? t.status;
+
   const filteredTasks = useMemo(() => {
     const today = toIsoToday(0);
-    return records.tasks.filter((t) => {
-      const p = t.payload as TaskPayload;
-      if (deptFilter !== 'All' && p.department !== deptFilter) return false;
-      if (memberFilter !== 'All') {
-        const target = teamRoster.find((m) => m.name === memberFilter);
-        if (target) {
-          if (!isTaskAssignedToMember(p, target)) return false;
-        } else if ((p.assignedTo || '') !== memberFilter) {
+    return records.tasks
+      .filter((t) => {
+        const p = t.payload as TaskPayload;
+        const effectiveStatus = optimisticStatuses[t.id] ?? t.status;
+        if (deptFilter !== 'All' && p.department !== deptFilter) return false;
+        if (priorityFilter !== 'All' && normalizePriority(p.priority) !== priorityFilter) {
           return false;
         }
-      }
-      if (filterScope === 'mine' && !isTaskAssignedToUser(p, profile)) {
-        return false;
-      }
-      if (filterScope === 'created' && !isTaskCreatedByUser(p, t.ownerId, profile)) {
-        return false;
-      }
-      if (
-        filterScope === 'overdue' &&
-        (p.deadline >= today || t.status === 'Completed' || t.status === 'Cancelled')
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [records.tasks, deptFilter, memberFilter, filterScope, profile, teamRoster]);
+        if (memberFilter !== 'All') {
+          const target = teamRoster.find((m) => m.name === memberFilter);
+          if (target) {
+            if (!isTaskAssignedToMember(p, target)) return false;
+          } else if ((p.assignedTo || '') !== memberFilter) {
+            return false;
+          }
+        }
+        if (filterScope === 'mine' && !isTaskAssignedToUser(p, profile)) {
+          return false;
+        }
+        if (filterScope === 'created' && !isTaskCreatedByUser(p, t.ownerId, profile)) {
+          return false;
+        }
+        if (
+          filterScope === 'overdue' &&
+          (p.deadline >= today || effectiveStatus === 'Completed' || effectiveStatus === 'Cancelled')
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const pa = a.payload as TaskPayload;
+        const pb = b.payload as TaskPayload;
+        if (sortBy === 'priority') {
+          const diff =
+            PRIORITY_WEIGHT[normalizePriority(pb.priority)] -
+            PRIORITY_WEIGHT[normalizePriority(pa.priority)];
+          if (diff !== 0) return diff;
+          return (pa.deadline || '9999-12-31').localeCompare(pb.deadline || '9999-12-31');
+        }
+        const dlDiff = (pa.deadline || '9999-12-31').localeCompare(pb.deadline || '9999-12-31');
+        if (dlDiff !== 0) return dlDiff;
+        return (
+          PRIORITY_WEIGHT[normalizePriority(pb.priority)] -
+          PRIORITY_WEIGHT[normalizePriority(pa.priority)]
+        );
+      });
+  }, [
+    records.tasks,
+    deptFilter,
+    priorityFilter,
+    memberFilter,
+    filterScope,
+    sortBy,
+    profile,
+    teamRoster,
+    optimisticStatuses,
+  ]);
 
   const openNewTaskModal = (presetStatus = 'To Do', presetMemberName?: string) => {
     const preferredMember = presetMemberName
@@ -233,10 +365,11 @@ export function TeamTasksView() {
     setCustomAssigneeMode(Boolean(p.assignedTo) && !knownMember);
     setTaskForm({
       ...p,
+      priority: normalizePriority(p.priority),
       checklist: Array.isArray(p.checklist) ? p.checklist.map((c) => ({ ...c })) : [],
       comments: Array.isArray(p.comments) ? p.comments.map((c) => ({ ...c })) : [],
       title: t.title,
-      status: t.status,
+      status: getEffectiveStatus(t),
     });
     setTaskModalOpen(true);
   };
@@ -333,7 +466,51 @@ export function TeamTasksView() {
     task: WorkspaceRecord<TaskPayload>,
     nextStatus: string
   ) => {
-    await updateRecord('tasks', task.id, { status: nextStatus });
+    if (getEffectiveStatus(task) === nextStatus) return;
+    setBoardError(null);
+    setOptimisticStatuses((prev) => ({ ...prev, [task.id]: nextStatus }));
+    try {
+      await updateRecord('tasks', task.id, { status: nextStatus });
+    } catch (err) {
+      setBoardError(err instanceof Error ? err.message : 'Unable to move task status.');
+    } finally {
+      setOptimisticStatuses((prev) => {
+        const next = { ...prev };
+        delete next[task.id];
+        return next;
+      });
+    }
+  };
+
+  const handleQuickPriorityChange = async (
+    task: WorkspaceRecord<TaskPayload>,
+    nextPriority: TaskPriorityLevel
+  ) => {
+    const current = normalizePriority((task.payload as TaskPayload).priority);
+    if (current === nextPriority) return;
+    setBoardError(null);
+    try {
+      const nextPayload: TaskPayload = {
+        ...(task.payload as TaskPayload),
+        priority: nextPriority,
+      };
+      await updateRecord('tasks', task.id, {
+        payload: nextPayload as unknown as Record<string, unknown>,
+      });
+    } catch (err) {
+      setBoardError(err instanceof Error ? err.message : 'Unable to update task priority.');
+    }
+  };
+
+  const handleDropOnColumn = async (e: React.DragEvent, targetStatus: string) => {
+    e.preventDefault();
+    const droppedId = e.dataTransfer.getData('text/plain') || draggedTaskId;
+    setDraggedTaskId(null);
+    setDragOverStatus(null);
+    if (!droppedId) return;
+    const task = records.tasks.find((item) => item.id === droppedId);
+    if (!task) return;
+    await handleQuickStatusChange(task, targetStatus);
   };
 
   const handleAddChecklistItem = () => {
@@ -574,6 +751,19 @@ export function TeamTasksView() {
               </button>
             ))}
             <select
+              aria-label="Filter by priority"
+              value={priorityFilter}
+              onChange={(e) => setPriorityFilter(e.target.value as 'All' | TaskPriorityLevel)}
+              className="text-xs border border-[#E5E8EE] rounded-md px-2.5 py-1.5 bg-white text-[#14263D]"
+            >
+              <option value="All">All Priorities</option>
+              {TASK_PRIORITIES.map((p) => (
+                <option key={p} value={p}>
+                  {p} Priority
+                </option>
+              ))}
+            </select>
+            <select
               aria-label="Filter by team member"
               value={memberFilter}
               onChange={(e) => setMemberFilter(e.target.value)}
@@ -599,88 +789,180 @@ export function TeamTasksView() {
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              onClick={() => setSortBy((s) => (s === 'priority' ? 'deadline' : 'priority'))}
+              className="px-2.5 py-1.5 rounded-md border border-[#E5E8EE] bg-white text-xs font-medium text-[#14263D] hover:bg-[#F7F8FA] whitespace-nowrap"
+            >
+              Sort: {sortBy === 'priority' ? 'Priority' : 'Deadline'}
+            </button>
           </div>
         )}
       </div>
 
-      {viewMode === 'kanban' && (
-        <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-4">
-          {TASK_STATUSES.slice(0, 5).map((colStatus) => {
-            const colTasks = filteredTasks.filter((t) => t.status === colStatus);
-            return (
-              <div key={colStatus} className="bg-[#F7F8FA] border border-[#E5E8EE] rounded-lg p-3 min-h-[320px] flex flex-col">
-                <div className="flex items-center justify-between mb-3 px-1">
-                  <span className="text-xs font-semibold text-[#14263D]">{colStatus}</span>
-                  <span className="text-xs font-mono text-slate-500 tabular-nums">{colTasks.length}</span>
-                </div>
-                <div className="space-y-2.5 flex-1">
-                  {colTasks.map((t) => {
-                    const p = t.payload as TaskPayload;
-                    const checklist = Array.isArray(p.checklist) ? p.checklist : [];
-                    const doneCheck = checklist.filter((c) => c.done).length;
-                    const isSelfAdded =
-                      Boolean(p.createdBy) &&
-                      p.createdBy.trim().toLowerCase() === (p.assignedTo || '').trim().toLowerCase();
+      {boardError && (
+        <div className="mb-4 p-3 rounded-md bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-center justify-between gap-2">
+          <span>{boardError}</span>
+          <button
+            type="button"
+            onClick={() => setBoardError(null)}
+            className="text-rose-700 font-medium hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
-                    return (
-                      <div
-                        key={t.id}
-                        onClick={() => openEditTask(t)}
-                        className="bg-white border border-[#E5E8EE] rounded-md p-3 cursor-pointer hover:border-[#C6A66B] transition-colors"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="text-xs font-semibold text-[#14263D] leading-snug">{t.title}</div>
-                          {t.status !== 'Completed' && (
-                            <button
-                              type="button"
-                              title="Mark Completed"
-                              aria-label={`Complete ${t.title}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleQuickStatusChange(t, 'Completed');
-                              }}
-                              className="w-4 h-4 rounded-full border border-slate-300 hover:border-[#176B68] hover:text-[#176B68] text-transparent flex items-center justify-center shrink-0 mt-0.5"
-                            >
-                              <Check className="w-2.5 h-2.5" />
-                            </button>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-slate-500 mt-1">
-                          {p.department} · <span className="font-medium text-[#14263D]">{p.assignedTo}</span>
-                        </div>
-                        <div className="text-[10px] text-slate-400 mt-0.5">
-                          {isSelfAdded ? 'Self-created task' : `Assigned by ${p.createdBy || 'Manager'}`}
-                        </div>
-                        <div className="mt-2 pt-2 border-t border-[#E5E8EE] flex items-center justify-between text-[11px]">
-                          <div className="flex items-center gap-2">
-                            <span className="font-medium text-[#176B68]">{p.priority}</span>
-                            {checklist.length > 0 && (
-                              <span className="inline-flex items-center gap-1 font-mono text-slate-400 tabular-nums">
-                                <CheckSquare className="w-3 h-3" />
-                                {doneCheck}/{checklist.length}
-                              </span>
+      {viewMode === 'kanban' && (
+        <div>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+            <span>Drag any task card across columns to update its status, or click a priority tag to change urgency.</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {TASK_PRIORITIES.map((p) => (
+                <PriorityTag key={p} priority={p} />
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-4">
+            {TASK_STATUSES.slice(0, 5).map((colStatus) => {
+              const colTasks = filteredTasks.filter((t) => getEffectiveStatus(t) === colStatus);
+              const draggedTask = draggedTaskId
+                ? records.tasks.find((item) => item.id === draggedTaskId)
+                : null;
+              const isDropTarget =
+                dragOverStatus === colStatus &&
+                Boolean(draggedTask) &&
+                getEffectiveStatus(draggedTask!) !== colStatus;
+
+              return (
+                <div
+                  key={colStatus}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverStatus !== colStatus) setDragOverStatus(colStatus);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      setDragOverStatus((prev) => (prev === colStatus ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => void handleDropOnColumn(e, colStatus)}
+                  className={`rounded-lg p-3 min-h-[340px] flex flex-col border transition-colors ${
+                    isDropTarget
+                      ? 'bg-[#176B68]/[0.05] border-[#176B68] border-dashed'
+                      : 'bg-[#F7F8FA] border-[#E5E8EE]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-3 px-1">
+                    <span className="text-xs font-semibold text-[#14263D]">{colStatus}</span>
+                    <span className="text-xs font-mono text-slate-500 tabular-nums">{colTasks.length}</span>
+                  </div>
+
+                  {isDropTarget && (
+                    <div className="mb-2.5 px-2.5 py-1.5 rounded border border-dashed border-[#176B68]/60 bg-white/90 text-[11px] font-medium text-[#176B68] text-center">
+                      Drop to move to {colStatus}
+                    </div>
+                  )}
+
+                  <div className="space-y-2.5 flex-1">
+                    {colTasks.map((t) => {
+                      const p = t.payload as TaskPayload;
+                      const checklist = Array.isArray(p.checklist) ? p.checklist : [];
+                      const doneCheck = checklist.filter((c) => c.done).length;
+                      const isSelfAdded =
+                        Boolean(p.createdBy) &&
+                        p.createdBy.trim().toLowerCase() === (p.assignedTo || '').trim().toLowerCase();
+                      const isDragging = draggedTaskId === t.id;
+                      const currentStatus = getEffectiveStatus(t);
+
+                      return (
+                        <div
+                          key={t.id}
+                          draggable
+                          onDragStart={(e) => {
+                            e.dataTransfer.setData('text/plain', t.id);
+                            e.dataTransfer.effectAllowed = 'move';
+                            setDraggedTaskId(t.id);
+                          }}
+                          onDragEnd={() => {
+                            setDraggedTaskId(null);
+                            setDragOverStatus(null);
+                          }}
+                          onClick={() => openEditTask(t)}
+                          className={`bg-white border rounded-md p-3 cursor-grab active:cursor-grabbing transition-all ${
+                            isDragging
+                              ? 'opacity-45 border-[#176B68]'
+                              : 'border-[#E5E8EE] hover:border-[#C6A66B]'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-start gap-1.5 min-w-0">
+                              <GripVertical
+                                className="w-3.5 h-3.5 text-slate-300 shrink-0 mt-0.5"
+                                aria-hidden="true"
+                              />
+                              <div className="text-xs font-semibold text-[#14263D] leading-snug">
+                                {t.title}
+                              </div>
+                            </div>
+                            {currentStatus !== 'Completed' && (
+                              <button
+                                type="button"
+                                title="Mark Completed"
+                                aria-label={`Complete ${t.title}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleQuickStatusChange(t, 'Completed');
+                                }}
+                                className="w-4 h-4 rounded-full border border-slate-300 hover:border-[#176B68] hover:text-[#176B68] text-transparent flex items-center justify-center shrink-0 mt-0.5"
+                              >
+                                <Check className="w-2.5 h-2.5" />
+                              </button>
                             )}
                           </div>
-                          <span className="font-mono text-slate-500 tabular-nums flex items-center gap-1">
-                            <Calendar className="w-3 h-3" />
-                            {formatUKDate(p.deadline)}
-                          </span>
+                          <div className="text-[11px] text-slate-500 mt-1 pl-5">
+                            {p.department} · <span className="font-medium text-[#14263D]">{p.assignedTo}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-400 mt-0.5 pl-5">
+                            {isSelfAdded ? 'Self-created task' : `Assigned by ${p.createdBy || 'Manager'}`}
+                          </div>
+                          <div className="mt-2.5 pt-2 border-t border-[#E5E8EE] flex items-center justify-between gap-2 text-[11px]">
+                            <div className="flex items-center gap-1.5">
+                              <PriorityTag
+                                priority={p.priority}
+                                ariaLabel={`Change priority for ${t.title}`}
+                                onChange={(nextPrio) => void handleQuickPriorityChange(t, nextPrio)}
+                              />
+                              {checklist.length > 0 && (
+                                <span className="inline-flex items-center gap-1 font-mono text-slate-400 tabular-nums">
+                                  <CheckSquare className="w-3 h-3" />
+                                  {doneCheck}/{checklist.length}
+                                </span>
+                              )}
+                            </div>
+                            <span className="font-mono text-slate-500 tabular-nums flex items-center gap-1 shrink-0">
+                              <Calendar className="w-3 h-3" />
+                              {formatUKDate(p.deadline)}
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openNewTaskModal(colStatus)}
+                    className="mt-3 w-full py-1.5 text-xs text-slate-500 hover:text-[#14263D] hover:bg-white rounded border border-transparent hover:border-[#E5E8EE] transition-colors inline-flex items-center justify-center gap-1"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Add task</span>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => openNewTaskModal(colStatus)}
-                  className="mt-3 w-full py-1.5 text-xs text-slate-500 hover:text-[#14263D] hover:bg-white rounded border border-transparent hover:border-[#E5E8EE] transition-colors inline-flex items-center justify-center gap-1"
-                >
-                  <Plus className="w-3 h-3" />
-                  <span>Add task</span>
-                </button>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -691,6 +973,7 @@ export function TeamTasksView() {
               <thead>
                 <tr className="bg-[#F7F8FA] border-b border-[#E5E8EE] text-xs font-semibold text-slate-600">
                   <th className="px-4 py-3">Task</th>
+                  <th className="px-4 py-3">Priority</th>
                   <th className="px-4 py-3">Department &amp; Assignee</th>
                   <th className="px-4 py-3">Created By</th>
                   <th className="px-4 py-3">Deadline</th>
@@ -701,7 +984,7 @@ export function TeamTasksView() {
               <tbody className="divide-y divide-[#E5E8EE] text-sm">
                 {filteredTasks.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
+                    <td colSpan={7} className="px-4 py-10 text-center text-xs text-slate-500">
                       No tasks match the selected filters. Click &ldquo;Assign / New Task&rdquo; to create one.
                     </td>
                   </tr>
@@ -718,6 +1001,13 @@ export function TeamTasksView() {
                             </div>
                           )}
                         </td>
+                        <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                          <PriorityTag
+                            priority={p.priority}
+                            ariaLabel={`Priority for ${t.title}`}
+                            onChange={(nextPrio) => void handleQuickPriorityChange(t, nextPrio)}
+                          />
+                        </td>
                         <td className="px-4 py-3 text-xs text-slate-600">
                           <div className="font-medium text-[#14263D]">{p.assignedTo}</div>
                           <div className="text-slate-500">{p.department}</div>
@@ -727,7 +1017,7 @@ export function TeamTasksView() {
                         <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                           <select
                             aria-label={`Status for ${t.title}`}
-                            value={t.status}
+                            value={getEffectiveStatus(t)}
                             onChange={(e) => void handleQuickStatusChange(t, e.target.value)}
                             className="text-xs border border-[#E5E8EE] rounded px-2 py-1 bg-[#F7F8FA] text-[#14263D]"
                           >
@@ -1009,16 +1299,20 @@ export function TeamTasksView() {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Priority</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-slate-700">Priority</label>
+                <PriorityTag priority={taskForm.priority} />
+              </div>
               <select
-                value={taskForm.priority}
-                onChange={(e) => setTaskForm({ ...taskForm, priority: e.target.value as TaskPayload['priority'] })}
-                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
+                value={normalizePriority(taskForm.priority)}
+                onChange={(e) => setTaskForm({ ...taskForm, priority: e.target.value as TaskPriorityLevel })}
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
               >
-                <option value="Low">Low</option>
-                <option value="Medium">Medium</option>
-                <option value="High">High</option>
-                <option value="Urgent">Urgent</option>
+                {TASK_PRIORITIES.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
               </select>
             </div>
 
