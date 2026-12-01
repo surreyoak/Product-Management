@@ -1,18 +1,32 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Bell,
   Calendar,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  Eye,
+  FileText,
+  GitBranch,
   GripVertical,
+  Image as ImageIcon,
+  Link2,
   Minus,
+  Paperclip,
   Plus,
   Trash2,
+  Upload,
   UserCheck,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useAuth } from '../../context/AuthContext';
@@ -22,16 +36,38 @@ import {
   DepartmentName,
   ProjectMilestone,
   ProjectPayload,
+  TaskAttachment,
+  TaskAttachmentCategory,
+  TaskChecklistItem,
   TaskPayload,
   WorkspaceRecord,
 } from '../../types/erp';
-import { formatGBP, formatUKDate } from '../../lib/formatters';
+import { formatGBP, formatUKDate, formatUKDateTime } from '../../lib/formatters';
 import {
   buildTeamRoster,
   isTaskAssignedToMember,
   isTaskAssignedToUser,
   isTaskCreatedByUser,
 } from '../../lib/teamRoster';
+import {
+  ACCEPTED_FILE_INPUT_ATTR,
+  createLinkAttachment,
+  createRepositoryAttachment,
+  deleteTaskFileOnServer,
+  downloadTaskAttachment,
+  fetchTaskFileBlobUrl,
+  formatFileSize,
+  guessAttachmentCategory,
+  isPreviewableImage,
+  readSmallImageDataUrl,
+  uploadTaskFile,
+} from '../../lib/taskFileService';
+import {
+  getNormalizedTaskDates,
+  getTaskDependencies,
+  wouldCreateDependencyCycle,
+} from '../../lib/taskDependencies';
+import { TaskGanttTimeline } from './TaskGanttTimeline';
 import { ModuleHeader } from '../ui/ModuleHeader';
 import { Modal } from '../ui/Modal';
 
@@ -131,21 +167,33 @@ function toIsoToday(offsetDays = 0): string {
   return `${y}-${m}-${day}`;
 }
 
+interface TaskToastAlert {
+  id: string;
+  kind: 'status' | 'subtask' | 'assignment';
+  title: string;
+  message: string;
+  assignee: string;
+  department: string;
+  taskId?: string;
+}
+
 export function TeamTasksView() {
   const {
     records,
     usersList,
+    notifications,
     createRecord,
     updateRecord,
     deleteRecord,
     pushNotification,
+    markNotificationRead,
   } = useWorkspace();
-  const { profile, firebaseUser, effectiveRole } = useAuth();
+  const { profile, firebaseUser, effectiveRole, getIdToken } = useAuth();
 
   const isExecutiveAssigner =
     effectiveRole === 'Super Admin' || effectiveRole === 'Business Manager';
 
-  const [viewMode, setViewMode] = useState<'kanban' | 'list' | 'projects' | 'employees'>('kanban');
+  const [viewMode, setViewMode] = useState<'kanban' | 'list' | 'gantt' | 'projects' | 'employees'>('kanban');
   const [filterScope, setFilterScope] = useState<'all' | 'mine' | 'created' | 'overdue'>('all');
   const [deptFilter, setDeptFilter] = useState<string>('All');
   const [memberFilter, setMemberFilter] = useState<string>('All');
@@ -162,10 +210,243 @@ export function TeamTasksView() {
   const [savingTask, setSavingTask] = useState(false);
   const [taskError, setTaskError] = useState<string | null>(null);
   const [newChecklistItem, setNewChecklistItem] = useState('');
+  const [newChecklistAssignee, setNewChecklistAssignee] = useState('');
+  const [newChecklistDueDate, setNewChecklistDueDate] = useState('');
   const [newComment, setNewComment] = useState('');
+
+  // Inline sub-task drawers on Kanban & Task List
+  const [expandedSubtasks, setExpandedSubtasks] = useState<Record<string, boolean>>({});
+  const [inlineSubtaskDrafts, setInlineSubtaskDrafts] = useState<Record<string, string>>({});
+
+  // File-handling service state
+  const taskFileInputRef = useRef<HTMLInputElement>(null);
+  const [attachmentSourceTab, setAttachmentSourceTab] = useState<'upload' | 'repository' | 'link'>('upload');
+  const [attachmentCategory, setAttachmentCategory] = useState<TaskAttachmentCategory>('Document');
+  const [attachmentNote, setAttachmentNote] = useState('');
+  const [syncToRepo, setSyncToRepo] = useState(false);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [fileDropActive, setFileDropActive] = useState(false);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [selectedRepoDocId, setSelectedRepoDocId] = useState('');
+  const [linkTitle, setLinkTitle] = useState('');
+  const [linkUrl, setLinkUrl] = useState('');
+  const [previewData, setPreviewData] = useState<{
+    attachment: TaskAttachment;
+    blobUrl?: string;
+    textContent?: string;
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
 
   const [empModalOpen, setEmpModalOpen] = useState(false);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const [savingProject, setSavingProject] = useState(false);
+  const [newDependencyId, setNewDependencyId] = useState('');
+
+  // Task Notification & Toast Alert System
+  const [toasts, setToasts] = useState<TaskToastAlert[]>([]);
+  const [alertsOpen, setAlertsOpen] = useState(false);
+  const [alertsScope, setAlertsScope] = useState<'mine' | 'all'>('mine');
+  const alertsContainerRef = useRef<HTMLDivElement>(null);
+  const seenNotifIdsRef = useRef<Set<string> | null>(null);
+  const recentLocalToastKeysRef = useRef<Map<string, number>>(new Map());
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const [projectForm, setProjectForm] = useState({
+    title: '',
+    description: '',
+    startDate: toIsoToday(0),
+    endDate: toIsoToday(45),
+    budgetGbp: 5000,
+  });
+
+  useEffect(() => {
+    return () => {
+      if (previewData?.blobUrl && previewData.blobUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(previewData.blobUrl);
+      }
+    };
+  }, [previewData]);
+
+  useEffect(() => {
+    return () => {
+      toastTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+      toastTimersRef.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (
+        alertsOpen &&
+        alertsContainerRef.current &&
+        !alertsContainerRef.current.contains(e.target as Node)
+      ) {
+        setAlertsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [alertsOpen]);
+
+  const dismissToast = (toastId: string) => {
+    const timer = toastTimersRef.current.get(toastId);
+    if (timer) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(toastId);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== toastId));
+  };
+
+  const enqueueToast = (alert: Omit<TaskToastAlert, 'id'>) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [{ ...alert, id }, ...prev].slice(0, 4));
+    const timerId = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 6500);
+    toastTimersRef.current.set(id, timerId);
+  };
+
+  const taskAlerts = useMemo(() => {
+    return notifications
+      .filter((n) => n.linkModule === 'team-tasks')
+      .sort((a, b) => {
+        const ta =
+          typeof (a.createdAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
+            ? (a.createdAt as { toMillis: () => number }).toMillis()
+            : 0;
+        const tb =
+          typeof (b.createdAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
+            ? (b.createdAt as { toMillis: () => number }).toMillis()
+            : 0;
+        return tb - ta;
+      });
+  }, [notifications]);
+
+  const isAlertForCurrentUser = (n: { message: string; title: string; department: string }) => {
+    const myName = (profile?.fullName || '').trim().toLowerCase();
+    const myEmail = (profile?.email || '').trim().toLowerCase();
+    const msg = `${n.title} ${n.message}`.toLowerCase();
+    if (myName && msg.includes(myName)) return true;
+    if (myEmail && msg.includes(myEmail)) return true;
+    if (profile?.department && n.department === profile.department) return true;
+    return false;
+  };
+
+  const myTaskAlerts = useMemo(
+    () => taskAlerts.filter((n) => isAlertForCurrentUser(n)),
+    [taskAlerts, profile]
+  );
+
+  const unreadTaskAlertsCount = useMemo(
+    () => taskAlerts.filter((n) => !n.isRead).length,
+    [taskAlerts]
+  );
+
+  const unreadMyTaskAlertsCount = useMemo(
+    () => myTaskAlerts.filter((n) => !n.isRead).length,
+    [myTaskAlerts]
+  );
+
+  // Real-time remote Firestore notification listener -> surfaces live toasts for team members
+  useEffect(() => {
+    if (seenNotifIdsRef.current === null) {
+      seenNotifIdsRef.current = new Set(notifications.map((n) => n.id));
+      return;
+    }
+
+    const now = Date.now();
+    // Prune expired dedupe keys
+    recentLocalToastKeysRef.current.forEach((ts, key) => {
+      if (now - ts > 6000) recentLocalToastKeysRef.current.delete(key);
+    });
+
+    for (const n of notifications) {
+      if (seenNotifIdsRef.current.has(n.id)) continue;
+      seenNotifIdsRef.current.add(n.id);
+
+      if (n.isRead || n.linkModule !== 'team-tasks') continue;
+
+      const dedupeKey = `${n.type}::${n.title}`;
+      const localTs = recentLocalToastKeysRef.current.get(dedupeKey);
+      if (localTs && now - localTs < 6000) continue;
+
+      if (!isExecutiveAssigner && !isAlertForCurrentUser(n)) continue;
+
+      const kind: TaskToastAlert['kind'] =
+        n.type === 'Sub-task Added'
+          ? 'subtask'
+          : n.type === 'Task Status Change'
+            ? 'status'
+            : 'assignment';
+
+      const matchingTask = records.tasks.find((t) => n.title.endsWith(`: ${t.title}`));
+
+      enqueueToast({
+        kind,
+        title: n.title,
+        message: n.message,
+        assignee: matchingTask ? (matchingTask.payload as TaskPayload).assignedTo : '',
+        department: n.department,
+        taskId: matchingTask?.id,
+      });
+    }
+  }, [notifications, records.tasks, isExecutiveAssigner, profile]);
+
+  const emitTaskNotification = async (input: {
+    kind: TaskToastAlert['kind'];
+    type: 'Sub-task Added' | 'Task Status Change' | 'Task Assignment';
+    title: string;
+    message: string;
+    department: string;
+    assignee: string;
+    taskId?: string;
+  }) => {
+    const dedupeKey = `${input.type}::${input.title}`;
+    recentLocalToastKeysRef.current.set(dedupeKey, Date.now());
+
+    enqueueToast({
+      kind: input.kind,
+      title: input.title,
+      message: input.message,
+      assignee: input.assignee,
+      department: input.department,
+      taskId: input.taskId,
+    });
+
+    try {
+      await pushNotification({
+        title: input.title,
+        message: input.message,
+        type: input.type,
+        department: input.department,
+        linkModule: 'team-tasks',
+      });
+    } catch (err) {
+      console.error('Failed to persist task notification:', err);
+    }
+  };
+
+  const getUnreadAlertsForTask = (taskTitle: string) =>
+    taskAlerts.filter((n) => !n.isRead && n.title.endsWith(`: ${taskTitle}`));
+
+  const markTaskAlertsRead = (taskTitle: string) => {
+    const matching = getUnreadAlertsForTask(taskTitle);
+    matching.forEach((n) => {
+      void markNotificationRead(n.id);
+    });
+  };
+
+  const getMemberUnreadAlertCount = (memberName: string) => {
+    const clean = memberName.trim().toLowerCase();
+    if (!clean) return 0;
+    return taskAlerts.filter(
+      (n) =>
+        !n.isRead &&
+        (n.message.toLowerCase().includes(`assigned to ${clean}`) ||
+          n.message.toLowerCase().includes(`to ${clean}`))
+    ).length;
+  };
 
   const teamRoster = useMemo(
     () => buildTeamRoster(usersList, records.employees, profile),
@@ -202,6 +483,8 @@ export function TeamTasksView() {
     actualHours: 0,
     checklist: [],
     comments: [],
+    attachments: [],
+    dependsOnTaskIds: [],
     completionNotes: '',
   });
 
@@ -304,7 +587,11 @@ export function TeamTasksView() {
     optimisticStatuses,
   ]);
 
-  const openNewTaskModal = (presetStatus = 'To Do', presetMemberName?: string) => {
+  const openNewTaskModal = (
+    presetStatus = 'To Do',
+    presetMemberName?: string,
+    presetProjectId?: string
+  ) => {
     const preferredMember = presetMemberName
       ? teamRoster.find((m) => m.name === presetMemberName)
       : isExecutiveAssigner
@@ -325,7 +612,15 @@ export function TeamTasksView() {
 
     setEditingTask(null);
     setTaskError(null);
+    setAttachmentError(null);
+    setAttachmentNote('');
+    setLinkTitle('');
+    setLinkUrl('');
+    setSelectedRepoDocId(records.documents[0]?.id || '');
     setNewChecklistItem('');
+    setNewChecklistAssignee('');
+    setNewChecklistDueDate('');
+    setNewDependencyId('');
     setNewComment('');
     setCustomAssigneeMode(false);
     setTaskForm({
@@ -338,7 +633,7 @@ export function TeamTasksView() {
       assignedToRole: preferredMember?.role,
       createdBy: profile?.fullName || profile?.email || 'Manager',
       createdByUid: firebaseUser?.uid || profile?.uid,
-      projectId: records.projects[0]?.id || 'inhire-uk-launch-2026-2027',
+      projectId: presetProjectId || records.projects[0]?.id || 'inhire-uk-launch-2026-2027',
       priority: 'Medium',
       startDate: toIsoToday(0),
       deadline: toIsoToday(7),
@@ -346,13 +641,17 @@ export function TeamTasksView() {
       actualHours: 0,
       checklist: [],
       comments: [],
+      attachments: [],
+      dependsOnTaskIds: [],
       completionNotes: '',
     });
     setTaskModalOpen(true);
   };
 
   const openEditTask = (t: WorkspaceRecord<TaskPayload>) => {
+    markTaskAlertsRead(t.title);
     const p = t.payload;
+    const normalizedDates = getNormalizedTaskDates(t, toIsoToday(0));
     const knownMember = teamRoster.some(
       (m) =>
         (p.assignedToUid && m.uid === p.assignedToUid) ||
@@ -360,14 +659,27 @@ export function TeamTasksView() {
     );
     setEditingTask(t);
     setTaskError(null);
+    setAttachmentError(null);
+    setAttachmentNote('');
+    setLinkTitle('');
+    setLinkUrl('');
+    setSelectedRepoDocId(records.documents[0]?.id || '');
     setNewChecklistItem('');
+    setNewChecklistAssignee('');
+    setNewChecklistDueDate('');
+    setNewDependencyId('');
     setNewComment('');
     setCustomAssigneeMode(Boolean(p.assignedTo) && !knownMember);
     setTaskForm({
       ...p,
+      projectId: p.projectId || records.projects[0]?.id || 'inhire-uk-launch-2026-2027',
+      startDate: p.startDate || normalizedDates.startDate,
+      deadline: p.deadline || normalizedDates.deadline,
       priority: normalizePriority(p.priority),
       checklist: Array.isArray(p.checklist) ? p.checklist.map((c) => ({ ...c })) : [],
       comments: Array.isArray(p.comments) ? p.comments.map((c) => ({ ...c })) : [],
+      attachments: Array.isArray(p.attachments) ? p.attachments.map((a) => ({ ...a })) : [],
+      dependsOnTaskIds: getTaskDependencies(t),
       title: t.title,
       status: getEffectiveStatus(t),
     });
@@ -409,6 +721,10 @@ export function TeamTasksView() {
       setTaskError('Please select or enter an assignee.');
       return;
     }
+    if (taskForm.startDate && taskForm.deadline && taskForm.startDate > taskForm.deadline) {
+      setTaskError('Deadline cannot be earlier than start date.');
+      return;
+    }
     setSavingTask(true);
     setTaskError(null);
     try {
@@ -424,14 +740,70 @@ export function TeamTasksView() {
           : firebaseUser?.uid || profile?.uid,
       };
 
+      const actorName = profile?.fullName || profile?.email || 'Team Member';
+
       if (editingTask) {
+        const prevStatus = getEffectiveStatus(editingTask);
+        const prevPayload = editingTask.payload as TaskPayload;
+        const prevChecklist = Array.isArray(prevPayload.checklist) ? prevPayload.checklist : [];
+        const prevIds = new Set(prevChecklist.map((c) => c.id).filter(Boolean));
+        const nextChecklist = Array.isArray(cleanPayload.checklist) ? cleanPayload.checklist : [];
+
+        const addedChecklist = nextChecklist.filter((item, idx) =>
+          item.id ? !prevIds.has(item.id) : idx >= prevChecklist.length
+        );
+
         await updateRecord('tasks', editingTask.id, {
           title: title.trim(),
           status,
           payload: cleanPayload as unknown as Record<string, unknown>,
         });
+
+        if (prevStatus !== status) {
+          await emitTaskNotification({
+            kind: 'status',
+            type: 'Task Status Change',
+            title: `Status Changed: ${title.trim()}`,
+            message: `Assigned to ${cleanPayload.assignedTo} · ${actorName} moved status from ${prevStatus} to ${status}.`,
+            department: cleanPayload.department,
+            assignee: cleanPayload.assignedTo,
+            taskId: editingTask.id,
+          });
+        }
+
+        if (addedChecklist.length > 0) {
+          const previewLabels = addedChecklist
+            .slice(0, 2)
+            .map((c) => `"${c.label}"`)
+            .join(', ');
+          const extra = addedChecklist.length > 2 ? ` +${addedChecklist.length - 2} more` : '';
+          await emitTaskNotification({
+            kind: 'subtask',
+            type: 'Sub-task Added',
+            title: `New Sub-task: ${title.trim()}`,
+            message: `Assigned to ${cleanPayload.assignedTo} · ${actorName} added ${addedChecklist.length} sub-task${addedChecklist.length > 1 ? 's' : ''}: ${previewLabels}${extra}.`,
+            department: cleanPayload.department,
+            assignee: cleanPayload.assignedTo,
+            taskId: editingTask.id,
+          });
+        }
+
+        if (
+          prevPayload.assignedTo.trim().toLowerCase() !==
+          cleanPayload.assignedTo.trim().toLowerCase()
+        ) {
+          await emitTaskNotification({
+            kind: 'assignment',
+            type: 'Task Assignment',
+            title: `Task Assigned: ${title.trim()}`,
+            message: `Assigned to ${cleanPayload.assignedTo} · ${actorName} reassigned this ${cleanPayload.department} task (due ${formatUKDate(cleanPayload.deadline)}).`,
+            department: cleanPayload.department,
+            assignee: cleanPayload.assignedTo,
+            taskId: editingTask.id,
+          });
+        }
       } else {
-        await createRecord(
+        const createdId = await createRecord(
           'tasks',
           title.trim(),
           'tasks',
@@ -445,12 +817,23 @@ export function TeamTasksView() {
           cleanPayload.assignedTo.toLowerCase() === (profile?.fullName || '').trim().toLowerCase();
 
         if (!assignedToSelf) {
-          await pushNotification({
-            title: `Task Assigned: ${title.trim()}`,
-            message: `${profile?.fullName || 'Super Admin'} assigned a ${cleanPayload.priority} priority ${cleanPayload.department} task to ${cleanPayload.assignedTo} (due ${formatUKDate(cleanPayload.deadline)}).`,
+          await emitTaskNotification({
+            kind: 'assignment',
             type: 'Task Assignment',
+            title: `Task Assigned: ${title.trim()}`,
+            message: `Assigned to ${cleanPayload.assignedTo} · ${actorName} assigned a ${cleanPayload.priority} priority ${cleanPayload.department} task (due ${formatUKDate(cleanPayload.deadline)}).`,
             department: cleanPayload.department,
-            linkModule: 'team-tasks',
+            assignee: cleanPayload.assignedTo,
+            taskId: createdId,
+          });
+        } else if ((cleanPayload.checklist || []).length > 0) {
+          enqueueToast({
+            kind: 'subtask',
+            title: `Task Created: ${title.trim()}`,
+            message: `Saved with ${cleanPayload.checklist.length} sub-task${cleanPayload.checklist.length > 1 ? 's' : ''}.`,
+            assignee: cleanPayload.assignedTo,
+            department: cleanPayload.department,
+            taskId: createdId,
           });
         }
       }
@@ -466,11 +849,23 @@ export function TeamTasksView() {
     task: WorkspaceRecord<TaskPayload>,
     nextStatus: string
   ) => {
-    if (getEffectiveStatus(task) === nextStatus) return;
+    const prevStatus = getEffectiveStatus(task);
+    if (prevStatus === nextStatus) return;
     setBoardError(null);
     setOptimisticStatuses((prev) => ({ ...prev, [task.id]: nextStatus }));
     try {
       await updateRecord('tasks', task.id, { status: nextStatus });
+      const p = task.payload as TaskPayload;
+      const actorName = profile?.fullName || profile?.email || 'Team Member';
+      await emitTaskNotification({
+        kind: 'status',
+        type: 'Task Status Change',
+        title: `Status Changed: ${task.title}`,
+        message: `Assigned to ${p.assignedTo} · ${actorName} updated status from ${prevStatus} to ${nextStatus}.`,
+        department: p.department,
+        assignee: p.assignedTo,
+        taskId: task.id,
+      });
     } catch (err) {
       setBoardError(err instanceof Error ? err.message : 'Unable to move task status.');
     } finally {
@@ -513,13 +908,193 @@ export function TeamTasksView() {
     await handleQuickStatusChange(task, targetStatus);
   };
 
+  const handleUpdateTaskDates = async (
+    task: WorkspaceRecord<TaskPayload>,
+    nextStartDate: string,
+    nextDeadline: string
+  ) => {
+    setBoardError(null);
+    try {
+      const nextPayload: TaskPayload = {
+        ...(task.payload as TaskPayload),
+        startDate: nextStartDate,
+        deadline: nextDeadline,
+      };
+      await updateRecord('tasks', task.id, {
+        payload: nextPayload as unknown as Record<string, unknown>,
+      });
+    } catch (err) {
+      setBoardError(err instanceof Error ? err.message : 'Unable to reschedule task dates.');
+    }
+  };
+
+  const handleUpdateTaskDependencies = async (
+    task: WorkspaceRecord<TaskPayload>,
+    nextDependsOnTaskIds: string[]
+  ) => {
+    setBoardError(null);
+    try {
+      const nextPayload: TaskPayload = {
+        ...(task.payload as TaskPayload),
+        dependsOnTaskIds: nextDependsOnTaskIds,
+      };
+      await updateRecord('tasks', task.id, {
+        payload: nextPayload as unknown as Record<string, unknown>,
+      });
+    } catch (err) {
+      setBoardError(err instanceof Error ? err.message : 'Unable to update task dependencies.');
+    }
+  };
+
+  const handleSaveProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!projectForm.title.trim()) return;
+    setSavingProject(true);
+    try {
+      const projPayload: ProjectPayload = {
+        description: projectForm.description.trim() || 'Cross-departmental initiative tracked in INHIRE ERP.',
+        budgetGbp: Number(projectForm.budgetGbp) || 0,
+        startDate: projectForm.startDate,
+        endDate: projectForm.endDate >= projectForm.startDate ? projectForm.endDate : projectForm.startDate,
+        progressPct: 0,
+        assignedMembers: [profile?.department || 'Management'],
+        milestones: [
+          {
+            id: `ms-${Date.now()}`,
+            name: 'Kickoff & Delivery',
+            windowLabel: 'Phase 1',
+            startDate: projectForm.startDate,
+            endDate: projectForm.endDate >= projectForm.startDate ? projectForm.endDate : projectForm.startDate,
+            owner: profile?.fullName || 'Project Lead',
+            progressPct: 0,
+            status: 'Not Started',
+          },
+        ],
+      };
+      await createRecord(
+        'projects',
+        projectForm.title.trim(),
+        'projects',
+        'In Progress',
+        projPayload as unknown as Record<string, unknown>,
+        false
+      );
+      setProjectForm({
+        title: '',
+        description: '',
+        startDate: toIsoToday(0),
+        endDate: toIsoToday(45),
+        budgetGbp: 5000,
+      });
+      setProjectModalOpen(false);
+    } finally {
+      setSavingProject(false);
+    }
+  };
+
   const handleAddChecklistItem = () => {
-    if (!newChecklistItem.trim()) return;
+    const text = newChecklistItem.trim();
+    if (!text) return;
+    const nextItem: TaskChecklistItem = {
+      id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      label: text,
+      done: false,
+      ...(newChecklistAssignee ? { assignee: newChecklistAssignee } : {}),
+      ...(newChecklistDueDate ? { dueDate: newChecklistDueDate } : {}),
+    };
     setTaskForm((prev) => ({
       ...prev,
-      checklist: [...(prev.checklist || []), { label: newChecklistItem.trim(), done: false }],
+      checklist: [...(prev.checklist || []), nextItem],
     }));
     setNewChecklistItem('');
+    setNewChecklistDueDate('');
+  };
+
+  const handleMoveChecklistItem = (index: number, direction: -1 | 1) => {
+    setTaskForm((prev) => {
+      const list = [...(prev.checklist || [])];
+      const target = index + direction;
+      if (target < 0 || target >= list.length) return prev;
+      const [moved] = list.splice(index, 1);
+      list.splice(target, 0, moved);
+      return { ...prev, checklist: list };
+    });
+  };
+
+  const handleSetAllChecklistDone = (done: boolean) => {
+    setTaskForm((prev) => ({
+      ...prev,
+      checklist: (prev.checklist || []).map((item) => ({ ...item, done })),
+    }));
+  };
+
+  const handleClearCompletedChecklist = () => {
+    setTaskForm((prev) => ({
+      ...prev,
+      checklist: (prev.checklist || []).filter((item) => !item.done),
+    }));
+  };
+
+  const toggleExpandSubtasks = (taskId: string) => {
+    setExpandedSubtasks((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
+  };
+
+  const handleToggleBoardSubtask = async (
+    task: WorkspaceRecord<TaskPayload>,
+    index: number
+  ) => {
+    setBoardError(null);
+    try {
+      const currentList = Array.isArray(task.payload?.checklist) ? task.payload.checklist : [];
+      const nextList = currentList.map((item, i) =>
+        i === index ? { ...item, done: !item.done } : item
+      );
+      const nextPayload: TaskPayload = {
+        ...(task.payload as TaskPayload),
+        checklist: nextList,
+      };
+      await updateRecord('tasks', task.id, {
+        payload: nextPayload as unknown as Record<string, unknown>,
+      });
+    } catch (err) {
+      setBoardError(err instanceof Error ? err.message : 'Unable to update sub-task.');
+    }
+  };
+
+  const handleQuickAddBoardSubtask = async (task: WorkspaceRecord<TaskPayload>) => {
+    const label = (inlineSubtaskDrafts[task.id] || '').trim();
+    if (!label) return;
+    setBoardError(null);
+    try {
+      const p = task.payload as TaskPayload;
+      const currentList = Array.isArray(p?.checklist) ? p.checklist : [];
+      const nextItem: TaskChecklistItem = {
+        id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        label,
+        done: false,
+      };
+      const nextPayload: TaskPayload = {
+        ...p,
+        checklist: [...currentList, nextItem],
+      };
+      setInlineSubtaskDrafts((prev) => ({ ...prev, [task.id]: '' }));
+      await updateRecord('tasks', task.id, {
+        payload: nextPayload as unknown as Record<string, unknown>,
+      });
+
+      const actorName = profile?.fullName || profile?.email || 'Team Member';
+      await emitTaskNotification({
+        kind: 'subtask',
+        type: 'Sub-task Added',
+        title: `New Sub-task: ${task.title}`,
+        message: `Assigned to ${p.assignedTo} · ${actorName} added sub-task "${label}".`,
+        department: p.department,
+        assignee: p.assignedTo,
+        taskId: task.id,
+      });
+    } catch (err) {
+      setBoardError(err instanceof Error ? err.message : 'Unable to add sub-task.');
+    }
   };
 
   const handleAddComment = () => {
@@ -536,6 +1111,195 @@ export function TeamTasksView() {
       ],
     }));
     setNewComment('');
+  };
+
+  const persistTaskAttachments = async (nextAttachments: TaskAttachment[]) => {
+    setTaskForm((prev) => ({ ...prev, attachments: nextAttachments }));
+    if (editingTask) {
+      const updatedPayload: TaskPayload = {
+        ...(editingTask.payload as TaskPayload),
+        attachments: nextAttachments,
+      };
+      await updateRecord('tasks', editingTask.id, {
+        payload: updatedPayload as unknown as Record<string, unknown>,
+      });
+      setEditingTask((prev) => (prev ? { ...prev, payload: updatedPayload } : prev));
+    }
+  };
+
+  const handleUploadTaskFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    setUploadingFiles(true);
+    setAttachmentError(null);
+    try {
+      const uploadedBy = profile?.fullName || profile?.email || 'Team Member';
+      const uploadedByUid = firebaseUser?.uid || profile?.uid;
+      const added: TaskAttachment[] = [];
+
+      for (const file of files) {
+        const chosenCategory =
+          files.length > 1 ? guessAttachmentCategory(file.name) : attachmentCategory;
+        const att = await uploadTaskFile({
+          file,
+          taskId: editingTask?.id,
+          category: chosenCategory,
+          notes: attachmentNote,
+          uploadedBy,
+          uploadedByUid,
+          getIdToken,
+        });
+        added.push(att);
+
+        if (syncToRepo) {
+          const ext = file.name.split('.').pop()?.toUpperCase() || 'FILE';
+          let contentPreview = `Task attachment (${chosenCategory}) linked from ${
+            taskForm.title.trim() || 'Team Task'
+          }: ${file.name} (${formatFileSize(file.size)})`;
+          if (
+            file.type.startsWith('text/') ||
+            file.name.endsWith('.csv') ||
+            file.name.endsWith('.md') ||
+            file.name.endsWith('.txt')
+          ) {
+            contentPreview = (await file.text()).slice(0, 8000);
+          } else {
+            const smallImg = await readSmallImageDataUrl(file);
+            if (smallImg) contentPreview = smallImg;
+          }
+
+          await createRecord('documents', file.name.replace(/\.[^.]+$/, ''), 'documents', 'Active', {
+            category: chosenCategory === 'Design Asset' ? 'Marketing Assets' : 'Business Documents',
+            folder: taskForm.department,
+            fileName: file.name,
+            fileType: ext,
+            fileSizeKb: Math.max(1, Math.ceil(file.size / 1024)),
+            linkedEntity: taskForm.title.trim() || 'Team Task',
+            expiryDate: '2027-12-31',
+            version: '1.0',
+            notes: attachmentNote.trim() || `Attached to ${taskForm.department} task`,
+            contentPreview,
+            uploadedBy,
+          });
+        }
+      }
+
+      const nextAttachments = [...(taskForm.attachments || []), ...added];
+      await persistTaskAttachments(nextAttachments);
+      setAttachmentNote('');
+    } catch (err) {
+      setAttachmentError(err instanceof Error ? err.message : 'Unable to attach file(s).');
+    } finally {
+      setUploadingFiles(false);
+    }
+  };
+
+  const handleAttachRepoDocument = async () => {
+    setAttachmentError(null);
+    const docRec = records.documents.find((d) => d.id === selectedRepoDocId);
+    if (!docRec) {
+      setAttachmentError('Please select a document from the Central Document Repository.');
+      return;
+    }
+    try {
+      const att = createRepositoryAttachment({
+        docRecord: docRec,
+        category: attachmentCategory,
+        uploadedBy: profile?.fullName || profile?.email || 'Team Member',
+        uploadedByUid: firebaseUser?.uid || profile?.uid,
+        notes: attachmentNote,
+      });
+      await persistTaskAttachments([...(taskForm.attachments || []), att]);
+      setAttachmentNote('');
+    } catch (err) {
+      setAttachmentError(err instanceof Error ? err.message : 'Unable to link document.');
+    }
+  };
+
+  const handleAttachExternalLink = async () => {
+    setAttachmentError(null);
+    if (!linkTitle.trim() || !linkUrl.trim()) {
+      setAttachmentError('Please provide both an asset title and an https:// URL.');
+      return;
+    }
+    try {
+      const att = createLinkAttachment({
+        name: linkTitle,
+        url: linkUrl,
+        category: attachmentCategory,
+        uploadedBy: profile?.fullName || profile?.email || 'Team Member',
+        uploadedByUid: firebaseUser?.uid || profile?.uid,
+        notes: attachmentNote,
+      });
+      await persistTaskAttachments([...(taskForm.attachments || []), att]);
+      setLinkTitle('');
+      setLinkUrl('');
+      setAttachmentNote('');
+    } catch (err) {
+      setAttachmentError(err instanceof Error ? err.message : 'Invalid attachment URL.');
+    }
+  };
+
+  const handleRemoveAttachment = async (att: TaskAttachment) => {
+    setAttachmentError(null);
+    try {
+      const nextAttachments = (taskForm.attachments || []).filter((item) => item.id !== att.id);
+      await persistTaskAttachments(nextAttachments);
+      if (att.sourceType === 'upload' && att.fileId) {
+        await deleteTaskFileOnServer({ fileId: att.fileId, getIdToken });
+      }
+    } catch (err) {
+      setAttachmentError(err instanceof Error ? err.message : 'Could not remove attachment.');
+    }
+  };
+
+  const handleDownloadAttachment = async (att: TaskAttachment) => {
+    setAttachmentError(null);
+    try {
+      await downloadTaskAttachment({
+        attachment: att,
+        getIdToken,
+        documents: records.documents,
+      });
+    } catch (err) {
+      setAttachmentError(err instanceof Error ? err.message : 'Could not download attachment.');
+    }
+  };
+
+  const handlePreviewAttachment = async (att: TaskAttachment) => {
+    setAttachmentError(null);
+    if (att.sourceType === 'link') {
+      await handleDownloadAttachment(att);
+      return;
+    }
+
+    if (att.sourceType === 'repository' && att.repositoryDocId) {
+      const docRec = records.documents.find((d) => d.id === att.repositoryDocId);
+      const content = String(
+        docRec?.payload?.contentPreview || docRec?.payload?.notes || docRec?.title || 'No preview available.'
+      );
+      if (content.startsWith('data:image/')) {
+        setPreviewData({ attachment: att, blobUrl: content });
+      } else {
+        setPreviewData({ attachment: att, textContent: content });
+      }
+      return;
+    }
+
+    if (att.sourceType === 'upload' && att.fileId && isPreviewableImage(att.mimeType, att.name)) {
+      setPreviewLoading(true);
+      try {
+        const { blobUrl } = await fetchTaskFileBlobUrl({ fileId: att.fileId, getIdToken });
+        setPreviewData({ attachment: att, blobUrl });
+      } catch (err) {
+        setAttachmentError(err instanceof Error ? err.message : 'Could not load preview.');
+      } finally {
+        setPreviewLoading(false);
+      }
+      return;
+    }
+
+    await handleDownloadAttachment(att);
   };
 
   const handleSaveEmployee = async (e: React.FormEvent) => {
@@ -592,6 +1356,128 @@ export function TeamTasksView() {
         }
         actions={
           <>
+            <div ref={alertsContainerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setAlertsOpen((o) => !o)}
+                aria-label="Task Alerts"
+                className={`relative inline-flex items-center gap-1.5 px-3 py-2 border rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                  alertsOpen
+                    ? 'border-[#14263D] bg-[#F5F1E8] text-[#14263D]'
+                    : 'border-[#E5E8EE] bg-white text-[#14263D] hover:bg-[#F7F8FA]'
+                }`}
+              >
+                <Bell className="w-3.5 h-3.5 text-[#176B68]" />
+                <span>Task Alerts</span>
+                {unreadTaskAlertsCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#14263D] text-[#C6A66B] text-[10px] font-mono tabular-nums leading-none">
+                    {unreadTaskAlertsCount}
+                  </span>
+                )}
+              </button>
+
+              {alertsOpen && (
+                <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white border border-[#E5E8EE] rounded-lg shadow-xl z-40 overflow-hidden">
+                  <div className="px-4 py-2.5 border-b border-[#E5E8EE] bg-[#F7F8FA] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setAlertsScope('mine')}
+                        className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
+                          alertsScope === 'mine'
+                            ? 'bg-[#14263D] text-white'
+                            : 'text-slate-600 hover:text-[#14263D]'
+                        }`}
+                      >
+                        For You ({unreadMyTaskAlertsCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAlertsScope('all')}
+                        className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap ${
+                          alertsScope === 'all'
+                            ? 'bg-[#14263D] text-white'
+                            : 'text-slate-600 hover:text-[#14263D]'
+                        }`}
+                      >
+                        All Team ({unreadTaskAlertsCount})
+                      </button>
+                    </div>
+                    {unreadTaskAlertsCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          taskAlerts
+                            .filter((n) => !n.isRead)
+                            .forEach((n) => void markNotificationRead(n.id));
+                        }}
+                        className="text-[11px] font-medium text-[#176B68] hover:underline whitespace-nowrap"
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="max-h-80 overflow-y-auto divide-y divide-[#E5E8EE]">
+                    {(() => {
+                      const shown = alertsScope === 'mine' ? myTaskAlerts : taskAlerts;
+                      if (shown.length === 0) {
+                        return (
+                          <div className="p-5 text-center text-xs text-slate-500">
+                            No task status or sub-task alerts in this view yet.
+                          </div>
+                        );
+                      }
+                      return shown.slice(0, 15).map((n) => {
+                        const matchedTask = records.tasks.find((t) =>
+                          n.title.endsWith(`: ${t.title}`)
+                        );
+                        return (
+                          <div
+                            key={n.id}
+                            onClick={() => {
+                              if (!n.isRead) void markNotificationRead(n.id);
+                              if (matchedTask) {
+                                openEditTask(matchedTask);
+                                setAlertsOpen(false);
+                              }
+                            }}
+                            className={`px-4 py-3 text-xs cursor-pointer hover:bg-[#F5F1E8]/50 transition-colors ${
+                              !n.isRead ? 'bg-[#F5F1E8]/35' : 'bg-white'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-[#14263D] truncate">
+                                {n.title}
+                              </span>
+                              <span
+                                className={`text-[10px] font-mono shrink-0 ${
+                                  !n.isRead ? 'text-[#176B68] font-semibold' : 'text-slate-400'
+                                }`}
+                              >
+                                {!n.isRead ? 'Unread' : n.type}
+                              </span>
+                            </div>
+                            <p className="text-slate-600 mt-0.5 leading-relaxed">{n.message}</p>
+                            <div className="text-[11px] font-mono text-slate-400 mt-1 tabular-nums flex items-center justify-between gap-2">
+                              <span>
+                                {n.department} · {formatUKDateTime(n.createdAt)}
+                              </span>
+                              {matchedTask && (
+                                <span className="text-[#176B68] font-sans font-medium">
+                                  Open Task
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      });
+                    })()}
+                  </div>
+                </div>
+              )}
+            </div>
+
             {effectiveRole === 'Super Admin' && profile?.role === 'Super Admin' && (
               <button
                 type="button"
@@ -625,7 +1511,7 @@ export function TeamTasksView() {
       />
 
       {/* Current Team Task Ownership Strip */}
-      {(viewMode === 'kanban' || viewMode === 'list') && memberWorkload.length > 0 && (
+      {(viewMode === 'kanban' || viewMode === 'list' || viewMode === 'gantt') && memberWorkload.length > 0 && (
         <div className="bg-white border border-[#E5E8EE] rounded-lg p-4 mb-5">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div className="flex items-center gap-2 text-xs font-semibold text-[#14263D]">
@@ -667,6 +1553,7 @@ export function TeamTasksView() {
 
             {memberWorkload.map(({ member, total, openCount, doneCount, selfAdded }) => {
               const active = memberFilter === member.name;
+              const unreadAlerts = getMemberUnreadAlertCount(member.name);
               return (
                 <button
                   key={`${member.uid || member.name}`}
@@ -683,8 +1570,23 @@ export function TeamTasksView() {
                       {member.name}
                       {member.isCurrentUser ? ' (You)' : ''}
                     </span>
-                    <span className={`font-mono tabular-nums ${active ? 'text-[#C6A66B]' : 'text-[#176B68]'}`}>
-                      {total}
+                    <span className="flex items-center gap-1.5 font-mono tabular-nums">
+                      {unreadAlerts > 0 && (
+                        <span
+                          title={`${unreadAlerts} unread task alert(s)`}
+                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] ${
+                            active
+                              ? 'bg-[#C6A66B] text-[#14263D]'
+                              : 'bg-[#F5F1E8] text-[#176B68] border border-[#C6A66B]/50'
+                          }`}
+                        >
+                          <Bell className="w-2.5 h-2.5" />
+                          {unreadAlerts}
+                        </span>
+                      )}
+                      <span className={active ? 'text-[#C6A66B]' : 'text-[#176B68]'}>
+                        {total}
+                      </span>
                     </span>
                   </div>
                   <div
@@ -712,6 +1614,7 @@ export function TeamTasksView() {
             [
               ['kanban', 'Kanban Board'],
               ['list', 'Task List'],
+              ['gantt', 'Timeline / Gantt'],
               ['projects', 'Launch Project & Milestones'],
               ['employees', '12 Departments & Team'],
             ] as const
@@ -729,7 +1632,7 @@ export function TeamTasksView() {
           ))}
         </div>
 
-        {(viewMode === 'kanban' || viewMode === 'list') && (
+        {(viewMode === 'kanban' || viewMode === 'list' || viewMode === 'gantt') && (
           <div className="flex flex-wrap items-center gap-2">
             {(
               [
@@ -907,20 +1810,37 @@ export function TeamTasksView() {
                                 {t.title}
                               </div>
                             </div>
-                            {currentStatus !== 'Completed' && (
-                              <button
-                                type="button"
-                                title="Mark Completed"
-                                aria-label={`Complete ${t.title}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleQuickStatusChange(t, 'Completed');
-                                }}
-                                className="w-4 h-4 rounded-full border border-slate-300 hover:border-[#176B68] hover:text-[#176B68] text-transparent flex items-center justify-center shrink-0 mt-0.5"
-                              >
-                                <Check className="w-2.5 h-2.5" />
-                              </button>
-                            )}
+                            <div className="flex items-center gap-1 shrink-0 mt-0.5">
+                              {getUnreadAlertsForTask(t.title).length > 0 && (
+                                <button
+                                  type="button"
+                                  title="Unread update alert — click to mark read"
+                                  aria-label={`Mark alerts read for ${t.title}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    markTaskAlertsRead(t.title);
+                                  }}
+                                  className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-[#F5F1E8] border border-[#C6A66B]/60 text-[10px] font-mono text-[#14263D] tabular-nums"
+                                >
+                                  <Bell className="w-2.5 h-2.5 text-[#176B68]" />
+                                  <span>{getUnreadAlertsForTask(t.title).length}</span>
+                                </button>
+                              )}
+                              {currentStatus !== 'Completed' && (
+                                <button
+                                  type="button"
+                                  title="Mark Completed"
+                                  aria-label={`Complete ${t.title}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleQuickStatusChange(t, 'Completed');
+                                  }}
+                                  className="w-4 h-4 rounded-full border border-slate-300 hover:border-[#176B68] hover:text-[#176B68] text-transparent flex items-center justify-center"
+                                >
+                                  <Check className="w-2.5 h-2.5" />
+                                </button>
+                              )}
+                            </div>
                           </div>
                           <div className="text-[11px] text-slate-500 mt-1 pl-5">
                             {p.department} · <span className="font-medium text-[#14263D]">{p.assignedTo}</span>
@@ -928,6 +1848,18 @@ export function TeamTasksView() {
                           <div className="text-[10px] text-slate-400 mt-0.5 pl-5">
                             {isSelfAdded ? 'Self-created task' : `Assigned by ${p.createdBy || 'Manager'}`}
                           </div>
+
+                          {checklist.length > 0 && (
+                            <div className="mt-2 h-1 w-full bg-[#E5E8EE] rounded-full overflow-hidden">
+                              <div
+                                className="h-full bg-[#176B68] transition-all"
+                                style={{
+                                  width: `${Math.round((doneCheck / checklist.length) * 100)}%`,
+                                }}
+                              />
+                            </div>
+                          )}
+
                           <div className="mt-2.5 pt-2 border-t border-[#E5E8EE] flex items-center justify-between gap-2 text-[11px]">
                             <div className="flex items-center gap-1.5">
                               <PriorityTag
@@ -935,10 +1867,51 @@ export function TeamTasksView() {
                                 ariaLabel={`Change priority for ${t.title}`}
                                 onChange={(nextPrio) => void handleQuickPriorityChange(t, nextPrio)}
                               />
-                              {checklist.length > 0 && (
-                                <span className="inline-flex items-center gap-1 font-mono text-slate-400 tabular-nums">
-                                  <CheckSquare className="w-3 h-3" />
-                                  {doneCheck}/{checklist.length}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleExpandSubtasks(t.id);
+                                }}
+                                title={
+                                  expandedSubtasks[t.id]
+                                    ? 'Hide sub-tasks'
+                                    : 'Expand or add sub-tasks'
+                                }
+                                className={`inline-flex items-center gap-1 font-mono tabular-nums px-1.5 py-0.5 rounded border transition-colors ${
+                                  expandedSubtasks[t.id]
+                                    ? 'bg-[#F5F1E8] border-[#C6A66B]/60 text-[#14263D]'
+                                    : 'border-transparent text-slate-500 hover:bg-[#F7F8FA] hover:text-[#14263D]'
+                                }`}
+                              >
+                                <CheckSquare className="w-3 h-3 text-[#176B68]" />
+                                <span>
+                                  {checklist.length > 0
+                                    ? `${doneCheck}/${checklist.length}`
+                                    : '+ Steps'}
+                                </span>
+                                {expandedSubtasks[t.id] ? (
+                                  <ChevronDown className="w-2.5 h-2.5" />
+                                ) : (
+                                  <ChevronRight className="w-2.5 h-2.5" />
+                                )}
+                              </button>
+                              {Array.isArray(p.attachments) && p.attachments.length > 0 && (
+                                <span
+                                  className="inline-flex items-center gap-1 font-mono text-slate-500 tabular-nums"
+                                  title={`${p.attachments.length} attached file(s)`}
+                                >
+                                  <Paperclip className="w-3 h-3 text-[#176B68]" />
+                                  {p.attachments.length}
+                                </span>
+                              )}
+                              {getTaskDependencies(t).length > 0 && (
+                                <span
+                                  className="inline-flex items-center gap-1 font-mono text-slate-500 tabular-nums"
+                                  title={`Blocked by ${getTaskDependencies(t).length} task(s)`}
+                                >
+                                  <GitBranch className="w-3 h-3 text-[#176B68]" />
+                                  {getTaskDependencies(t).length}
                                 </span>
                               )}
                             </div>
@@ -947,6 +1920,83 @@ export function TeamTasksView() {
                               {formatUKDate(p.deadline)}
                             </span>
                           </div>
+
+                          {expandedSubtasks[t.id] && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="mt-2.5 pt-2.5 border-t border-[#E5E8EE] space-y-1.5"
+                            >
+                              {checklist.length === 0 ? (
+                                <div className="text-[11px] text-slate-400">
+                                  No sub-tasks yet. Break this task into steps below.
+                                </div>
+                              ) : (
+                                <div className="space-y-1 max-h-36 overflow-y-auto pr-0.5">
+                                  {checklist.map((item, idx) => (
+                                    <label
+                                      key={item.id || `${t.id}-sub-${idx}`}
+                                      className="flex items-start gap-1.5 text-[11px] cursor-pointer py-0.5 hover:bg-[#F7F8FA] rounded px-1"
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(item.done)}
+                                        onChange={() => void handleToggleBoardSubtask(t, idx)}
+                                        className="accent-[#176B68] mt-0.5 shrink-0"
+                                      />
+                                      <div className="min-w-0 flex-1">
+                                        <span
+                                          className={
+                                            item.done
+                                              ? 'line-through text-slate-400'
+                                              : 'text-[#14263D]'
+                                          }
+                                        >
+                                          {item.label}
+                                        </span>
+                                        {(item.assignee || item.dueDate) && (
+                                          <div className="text-[10px] text-slate-400 font-mono">
+                                            {[
+                                              item.assignee,
+                                              item.dueDate ? formatUKDate(item.dueDate) : '',
+                                            ]
+                                              .filter(Boolean)
+                                              .join(' · ')}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </label>
+                                  ))}
+                                </div>
+                              )}
+
+                              <div className="flex gap-1 pt-1">
+                                <input
+                                  value={inlineSubtaskDrafts[t.id] || ''}
+                                  onChange={(e) =>
+                                    setInlineSubtaskDrafts((prev) => ({
+                                      ...prev,
+                                      [t.id]: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void handleQuickAddBoardSubtask(t);
+                                    }
+                                  }}
+                                  placeholder="Add sub-task step..."
+                                  className="flex-1 min-w-0 px-2 py-1 text-[11px] border border-[#E5E8EE] rounded bg-[#F7F8FA] focus:bg-white focus:outline-none focus:border-[#14263D]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => void handleQuickAddBoardSubtask(t)}
+                                  className="px-2 py-1 bg-[#14263D] text-white rounded text-[11px] font-medium hover:bg-[#1e3757] shrink-0"
+                                >
+                                  Add
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -991,58 +2041,206 @@ export function TeamTasksView() {
                 ) : (
                   filteredTasks.map((t) => {
                     const p = t.payload as TaskPayload;
+                    const attachCount = Array.isArray(p.attachments) ? p.attachments.length : 0;
+                    const checklist = Array.isArray(p.checklist) ? p.checklist : [];
+                    const subtaskCount = checklist.length;
+                    const doneCheck = checklist.filter((c) => c.done).length;
+                    const isSubExpanded = Boolean(expandedSubtasks[t.id]);
                     return (
-                      <tr key={t.id} onClick={() => openEditTask(t)} className="hover:bg-[#F5F1E8]/40 cursor-pointer">
-                        <td className="px-4 py-3">
-                          <div className="font-medium text-[#14263D]">{t.title}</div>
-                          {Array.isArray(p.checklist) && p.checklist.length > 0 && (
-                            <div className="text-[11px] font-mono text-slate-400 mt-0.5 tabular-nums">
-                              {p.checklist.filter((c) => c.done).length}/{p.checklist.length} subtasks done
+                      <React.Fragment key={t.id}>
+                        <tr onClick={() => openEditTask(t)} className="hover:bg-[#F5F1E8]/40 cursor-pointer">
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium text-[#14263D]">{t.title}</span>
+                              {getUnreadAlertsForTask(t.title).length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    markTaskAlertsRead(t.title);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F5F1E8] border border-[#C6A66B]/60 text-[10px] font-mono text-[#14263D] tabular-nums"
+                                >
+                                  <Bell className="w-2.5 h-2.5 text-[#176B68]" />
+                                  <span>{getUnreadAlertsForTask(t.title).length} alert</span>
+                                </button>
+                              )}
                             </div>
-                          )}
-                        </td>
-                        <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
-                          <PriorityTag
-                            priority={p.priority}
-                            ariaLabel={`Priority for ${t.title}`}
-                            onChange={(nextPrio) => void handleQuickPriorityChange(t, nextPrio)}
-                          />
-                        </td>
-                        <td className="px-4 py-3 text-xs text-slate-600">
-                          <div className="font-medium text-[#14263D]">{p.assignedTo}</div>
-                          <div className="text-slate-500">{p.department}</div>
-                        </td>
-                        <td className="px-4 py-3 text-xs text-slate-500">{p.createdBy || 'Team'}</td>
-                        <td className="px-4 py-3 text-xs font-mono tabular-nums">{formatUKDate(p.deadline)}</td>
-                        <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
-                          <select
-                            aria-label={`Status for ${t.title}`}
-                            value={getEffectiveStatus(t)}
-                            onChange={(e) => void handleQuickStatusChange(t, e.target.value)}
-                            className="text-xs border border-[#E5E8EE] rounded px-2 py-1 bg-[#F7F8FA] text-[#14263D]"
-                          >
-                            {TASK_STATUSES.map((s) => (
-                              <option key={s} value={s}>
-                                {s}
-                              </option>
-                            ))}
-                          </select>
-                        </td>
-                        <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                          {canDeleteTask(t) ? (
-                            <button
-                              type="button"
-                              onClick={() => void deleteRecord('tasks', t.id)}
-                              aria-label={`Delete ${t.title}`}
-                              className="p-1.5 text-slate-400 hover:text-rose-700"
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-400 mt-0.5 tabular-nums">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleExpandSubtasks(t.id);
+                                }}
+                                className="inline-flex items-center gap-1 text-[#14263D] hover:text-[#176B68]"
+                              >
+                                {isSubExpanded ? (
+                                  <ChevronDown className="w-3 h-3" />
+                                ) : (
+                                  <ChevronRight className="w-3 h-3" />
+                                )}
+                                <CheckSquare className="w-3 h-3 text-[#176B68]" />
+                                <span>
+                                  {subtaskCount > 0
+                                    ? `${doneCheck}/${subtaskCount} sub-tasks`
+                                    : 'Add sub-tasks'}
+                                </span>
+                              </button>
+                              {attachCount > 0 && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex items-center gap-1 text-[#176B68]">
+                                    <Paperclip className="w-3 h-3" />
+                                    {attachCount} {attachCount === 1 ? 'file' : 'files'}
+                                  </span>
+                                </>
+                              )}
+                              {getTaskDependencies(t).length > 0 && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex items-center gap-1 text-[#14263D]">
+                                    <GitBranch className="w-3 h-3 text-[#176B68]" />
+                                    {getTaskDependencies(t).length}{' '}
+                                    {getTaskDependencies(t).length === 1 ? 'dependency' : 'dependencies'}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                            <PriorityTag
+                              priority={p.priority}
+                              ariaLabel={`Priority for ${t.title}`}
+                              onChange={(nextPrio) => void handleQuickPriorityChange(t, nextPrio)}
+                            />
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-600">
+                            <div className="font-medium text-[#14263D]">{p.assignedTo}</div>
+                            <div className="text-slate-500">{p.department}</div>
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-500">{p.createdBy || 'Team'}</td>
+                          <td className="px-4 py-3 text-xs font-mono tabular-nums">{formatUKDate(p.deadline)}</td>
+                          <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                            <select
+                              aria-label={`Status for ${t.title}`}
+                              value={getEffectiveStatus(t)}
+                              onChange={(e) => void handleQuickStatusChange(t, e.target.value)}
+                              className="text-xs border border-[#E5E8EE] rounded px-2 py-1 bg-[#F7F8FA] text-[#14263D]"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          ) : (
-                            <span className="text-[11px] text-slate-400">Assigned</span>
-                          )}
-                        </td>
-                      </tr>
+                              {TASK_STATUSES.map((s) => (
+                                <option key={s} value={s}>
+                                  {s}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
+                            {canDeleteTask(t) ? (
+                              <button
+                                type="button"
+                                onClick={() => void deleteRecord('tasks', t.id)}
+                                aria-label={`Delete ${t.title}`}
+                                className="p-1.5 text-slate-400 hover:text-rose-700"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">Assigned</span>
+                            )}
+                          </td>
+                        </tr>
+                        {isSubExpanded && (
+                          <tr className="bg-[#F7F8FA]/80">
+                            <td colSpan={7} className="px-6 py-3">
+                              <div className="max-w-3xl space-y-2 text-xs">
+                                <div className="flex items-center justify-between">
+                                  <span className="font-semibold text-[#14263D]">
+                                    Sub-tasks Breakdown ({doneCheck}/{subtaskCount} done)
+                                  </span>
+                                  {subtaskCount > 0 && (
+                                    <span className="font-mono text-slate-500 tabular-nums">
+                                      {Math.round((doneCheck / subtaskCount) * 100)}%
+                                    </span>
+                                  )}
+                                </div>
+                                {subtaskCount > 0 && (
+                                  <div className="h-1.5 w-full bg-[#E5E8EE] rounded-full overflow-hidden">
+                                    <div
+                                      className="h-full bg-[#176B68] transition-all"
+                                      style={{
+                                        width: `${Math.round((doneCheck / subtaskCount) * 100)}%`,
+                                      }}
+                                    />
+                                  </div>
+                                )}
+                                <div className="space-y-1">
+                                  {checklist.map((item, idx) => (
+                                    <label
+                                      key={item.id || `${t.id}-list-sub-${idx}`}
+                                      className="flex items-center justify-between gap-3 bg-white border border-[#E5E8EE] rounded px-3 py-1.5 cursor-pointer"
+                                    >
+                                      <span className="flex items-center gap-2 min-w-0">
+                                        <input
+                                          type="checkbox"
+                                          checked={Boolean(item.done)}
+                                          onChange={() => void handleToggleBoardSubtask(t, idx)}
+                                          className="accent-[#176B68]"
+                                        />
+                                        <span
+                                          className={
+                                            item.done
+                                              ? 'line-through text-slate-400'
+                                              : 'text-[#14263D]'
+                                          }
+                                        >
+                                          {item.label}
+                                        </span>
+                                      </span>
+                                      {(item.assignee || item.dueDate) && (
+                                        <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                                          {[
+                                            item.assignee,
+                                            item.dueDate ? formatUKDate(item.dueDate) : '',
+                                          ]
+                                            .filter(Boolean)
+                                            .join(' · ')}
+                                        </span>
+                                      )}
+                                    </label>
+                                  ))}
+                                </div>
+                                <div className="flex gap-2 pt-1">
+                                  <input
+                                    value={inlineSubtaskDrafts[t.id] || ''}
+                                    onChange={(e) =>
+                                      setInlineSubtaskDrafts((prev) => ({
+                                        ...prev,
+                                        [t.id]: e.target.value,
+                                      }))
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        void handleQuickAddBoardSubtask(t);
+                                      }
+                                    }}
+                                    placeholder="Add a manageable checklist step..."
+                                    className="flex-1 px-2.5 py-1.5 text-xs border border-[#E5E8EE] rounded bg-white"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleQuickAddBoardSubtask(t)}
+                                    className="px-3 py-1.5 bg-[#14263D] text-white rounded text-xs font-medium hover:bg-[#1e3757]"
+                                  >
+                                    Add Step
+                                  </button>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
                     );
                   })
                 )}
@@ -1052,8 +2250,46 @@ export function TeamTasksView() {
         </div>
       )}
 
+      {viewMode === 'gantt' && (
+        <TaskGanttTimeline
+          tasks={filteredTasks}
+          allTasks={records.tasks}
+          projects={records.projects}
+          todayIso={toIsoToday(0)}
+          getEffectiveStatus={getEffectiveStatus}
+          onSelectTask={openEditTask}
+          onUpdateTaskDates={handleUpdateTaskDates}
+          onUpdateTaskDependencies={handleUpdateTaskDependencies}
+          onCreateTaskForProject={(projId) => openNewTaskModal('To Do', undefined, projId)}
+        />
+      )}
+
       {viewMode === 'projects' && (
         <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-[#E5E8EE] rounded-lg px-4 py-3">
+            <div className="text-xs text-slate-600">
+              Manage multi-phase UK launch programmes and track how tasks align across projects.
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setViewMode('gantt')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#E5E8EE] bg-[#F7F8FA] rounded-md text-xs font-medium text-[#14263D] hover:bg-[#F5F1E8]"
+              >
+                <GitBranch className="w-3.5 h-3.5 text-[#176B68]" />
+                <span>View Gantt Timeline</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setProjectModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#14263D] text-white rounded-md text-xs font-medium hover:bg-[#1e3757]"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#C6A66B]" />
+                <span>New Project</span>
+              </button>
+            </div>
+          </div>
+
           {records.projects.map((proj) => {
             const p = proj.payload as ProjectPayload;
             return (
@@ -1317,13 +2553,24 @@ export function TeamTasksView() {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Deadline</label>
-              <input
-                type="date"
-                value={taskForm.deadline}
-                onChange={(e) => setTaskForm({ ...taskForm, deadline: e.target.value })}
-                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono"
-              />
+              <label className="block text-xs font-medium text-slate-700 mb-1">Project</label>
+              <select
+                aria-label="Project"
+                value={taskForm.projectId}
+                onChange={(e) => setTaskForm({ ...taskForm, projectId: e.target.value })}
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
+              >
+                {records.projects.map((proj) => (
+                  <option key={proj.id} value={proj.id}>
+                    {proj.title}
+                  </option>
+                ))}
+                {!records.projects.some((proj) => proj.id === taskForm.projectId) && (
+                  <option value={taskForm.projectId || 'general-ops'}>
+                    {taskForm.projectId || 'General Operations'}
+                  </option>
+                )}
+              </select>
             </div>
 
             <div>
@@ -1334,6 +2581,26 @@ export function TeamTasksView() {
                 step={0.5}
                 value={taskForm.estimatedHours}
                 onChange={(e) => setTaskForm({ ...taskForm, estimatedHours: Number(e.target.value) })}
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Start Date</label>
+              <input
+                type="date"
+                value={taskForm.startDate}
+                onChange={(e) => setTaskForm({ ...taskForm, startDate: e.target.value })}
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Deadline</label>
+              <input
+                type="date"
+                value={taskForm.deadline}
+                onChange={(e) => setTaskForm({ ...taskForm, deadline: e.target.value })}
                 className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono"
               />
             </div>
@@ -1350,67 +2617,626 @@ export function TeamTasksView() {
             />
           </div>
 
-          {/* Checklist Subtasks */}
-          <div className="pt-3 border-t border-[#E5E8EE]">
-            <div className="text-xs font-semibold text-[#14263D] mb-2">Subtasks Checklist</div>
-            {(taskForm.checklist || []).length > 0 && (
-              <div className="space-y-1.5 mb-2.5">
-                {(taskForm.checklist || []).map((item, idx) => (
-                  <div key={idx} className="flex items-center justify-between gap-2 bg-[#F7F8FA] px-2.5 py-1.5 rounded text-xs">
-                    <label className="flex items-center gap-2 cursor-pointer flex-1">
-                      <input
-                        type="checkbox"
-                        checked={item.done}
-                        onChange={(e) => {
-                          const next = (taskForm.checklist || []).map((c, i) =>
-                            i === idx ? { ...c, done: e.target.checked } : c
-                          );
-                          setTaskForm({ ...taskForm, checklist: next });
-                        }}
-                        className="accent-[#176B68]"
-                      />
-                      <span className={item.done ? 'line-through text-slate-400' : 'text-[#14263D]'}>
-                        {item.label}
-                      </span>
-                    </label>
+          {/* Task Dependencies (Blocked By) */}
+          <div className="pt-3 border-t border-[#E5E8EE] space-y-2">
+            {(() => {
+              const selectedDeps = taskForm.dependsOnTaskIds || [];
+              const candidateTasks = records.tasks.filter((cand) => {
+                if (editingTask && cand.id === editingTask.id) return false;
+                if (selectedDeps.includes(cand.id)) return false;
+                if (
+                  editingTask &&
+                  wouldCreateDependencyCycle(editingTask.id, cand.id, records.tasks)
+                ) {
+                  return false;
+                }
+                return true;
+              });
+
+              return (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[#14263D]">
+                      <GitBranch className="w-3.5 h-3.5 text-[#176B68]" />
+                      <span>Dependencies (Blocked By)</span>
+                      {selectedDeps.length > 0 && (
+                        <span className="font-mono text-slate-500 tabular-nums font-normal">
+                          ({selectedDeps.length})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {selectedDeps.length > 0 && (
+                    <div className="space-y-1.5">
+                      {selectedDeps.map((depId) => {
+                        const pred = records.tasks.find((item) => item.id === depId);
+                        if (!pred) return null;
+                        const predPayload = pred.payload as TaskPayload;
+                        const projTitle =
+                          records.projects.find((pr) => pr.id === predPayload.projectId)?.title ||
+                          'General';
+                        const hasScheduleConflict =
+                          getEffectiveStatus(pred) !== 'Completed' &&
+                          Boolean(taskForm.startDate) &&
+                          Boolean(predPayload.deadline) &&
+                          taskForm.startDate < predPayload.deadline;
+
+                        return (
+                          <div
+                            key={depId}
+                            className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border text-xs ${
+                              hasScheduleConflict
+                                ? 'bg-rose-50 border-rose-200'
+                                : 'bg-[#F7F8FA] border-[#E5E8EE]'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="font-medium text-[#14263D] truncate flex items-center gap-1.5">
+                                {hasScheduleConflict && (
+                                  <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                                )}
+                                <span className="truncate">{pred.title}</span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 font-mono truncate">
+                                {projTitle} · Due {formatUKDate(predPayload.deadline)} · {getEffectiveStatus(pred)}
+                                {hasScheduleConflict ? ' · Starts before predecessor finishes' : ''}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTaskForm((prev) => ({
+                                  ...prev,
+                                  dependsOnTaskIds: (prev.dependsOnTaskIds || []).filter(
+                                    (id) => id !== depId
+                                  ),
+                                }))
+                              }
+                              className="p-1 text-slate-400 hover:text-rose-700 shrink-0"
+                              aria-label={`Remove dependency ${pred.title}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="flex gap-2">
+                    <select
+                      aria-label="Select predecessor task"
+                      value={newDependencyId}
+                      onChange={(e) => setNewDependencyId(e.target.value)}
+                      className="flex-1 px-2.5 py-1.5 text-xs border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
+                    >
+                      <option value="">Select a task that must finish first...</option>
+                      {candidateTasks.map((cand) => {
+                        const cp = cand.payload as TaskPayload;
+                        const projName =
+                          records.projects.find((pr) => pr.id === cp.projectId)?.title ||
+                          'General';
+                        return (
+                          <option key={cand.id} value={cand.id}>
+                            {cand.title} — {projName} (Due {formatUKDate(cp.deadline)})
+                          </option>
+                        );
+                      })}
+                    </select>
                     <button
                       type="button"
-                      onClick={() =>
-                        setTaskForm({
-                          ...taskForm,
-                          checklist: (taskForm.checklist || []).filter((_, i) => i !== idx),
-                        })
-                      }
-                      className="text-slate-400 hover:text-rose-700"
-                      aria-label="Remove checklist item"
+                      disabled={!newDependencyId}
+                      onClick={() => {
+                        if (!newDependencyId) return;
+                        setTaskForm((prev) => ({
+                          ...prev,
+                          dependsOnTaskIds: Array.from(
+                            new Set([...(prev.dependsOnTaskIds || []), newDependencyId])
+                          ),
+                        }));
+                        setNewDependencyId('');
+                      }}
+                      className="px-3 py-1.5 bg-[#F5F1E8] text-xs font-medium rounded-md border border-[#C6A66B]/40 text-[#14263D] disabled:opacity-50 whitespace-nowrap"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      Add Dependency
                     </button>
                   </div>
+                </>
+              );
+            })()}
+          </div>
+
+          {/* Sub-tasks Checklist */}
+          <div className="pt-3 border-t border-[#E5E8EE] space-y-2.5">
+            {(() => {
+              const list = taskForm.checklist || [];
+              const doneCount = list.filter((c) => c.done).length;
+              const pct = list.length > 0 ? Math.round((doneCount / list.length) * 100) : 0;
+              return (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[#14263D]">
+                      <CheckSquare className="w-3.5 h-3.5 text-[#176B68]" />
+                      <span>Sub-tasks Checklist</span>
+                      {list.length > 0 && (
+                        <span className="font-mono text-slate-500 tabular-nums font-normal">
+                          {doneCount}/{list.length} ({pct}%)
+                        </span>
+                      )}
+                    </div>
+                    {list.length > 0 && (
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleSetAllChecklistDone(doneCount < list.length)
+                          }
+                          className="text-[#176B68] font-medium hover:underline"
+                        >
+                          {doneCount < list.length ? 'Check all' : 'Uncheck all'}
+                        </button>
+                        {doneCount > 0 && (
+                          <>
+                            <span aria-hidden="true" className="text-slate-300">·</span>
+                            <button
+                              type="button"
+                              onClick={handleClearCompletedChecklist}
+                              className="text-slate-500 hover:text-rose-700"
+                            >
+                              Clear completed
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {list.length > 0 && (
+                    <div className="h-1.5 w-full bg-[#E5E8EE] rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#176B68] transition-all"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  )}
+
+                  {list.length > 0 && (
+                    <div className="space-y-1.5">
+                      {list.map((item, idx) => (
+                        <div
+                          key={item.id || `modal-sub-${idx}`}
+                          className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 bg-[#F7F8FA] border border-[#E5E8EE] px-2.5 py-1.5 rounded text-xs"
+                        >
+                          <div className="flex items-center gap-2 flex-1 min-w-[180px]">
+                            <input
+                              type="checkbox"
+                              checked={item.done}
+                              aria-label={`Mark sub-task ${item.label} complete`}
+                              onChange={(e) => {
+                                const next = list.map((c, i) =>
+                                  i === idx ? { ...c, done: e.target.checked } : c
+                                );
+                                setTaskForm({ ...taskForm, checklist: next });
+                              }}
+                              className="accent-[#176B68] shrink-0"
+                            />
+                            <input
+                              value={item.label}
+                              aria-label={`Sub-task title ${idx + 1}`}
+                              onChange={(e) => {
+                                const next = list.map((c, i) =>
+                                  i === idx ? { ...c, label: e.target.value } : c
+                                );
+                                setTaskForm({ ...taskForm, checklist: next });
+                              }}
+                              className={`flex-1 bg-transparent border-b border-transparent focus:border-[#C6A66B] focus:outline-none text-xs py-0.5 ${
+                                item.done ? 'line-through text-slate-400' : 'text-[#14263D]'
+                              }`}
+                            />
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <select
+                              aria-label={`Sub-task ${idx + 1} owner`}
+                              value={item.assignee || ''}
+                              onChange={(e) => {
+                                const next = list.map((c, i) =>
+                                  i === idx
+                                    ? { ...c, assignee: e.target.value || undefined }
+                                    : c
+                                );
+                                setTaskForm({ ...taskForm, checklist: next });
+                              }}
+                              className="px-1.5 py-1 text-[11px] border border-[#E5E8EE] rounded bg-white text-slate-600 max-w-[115px]"
+                            >
+                              <option value="">Owner</option>
+                              {teamRoster.map((m) => (
+                                <option key={m.uid || m.name} value={m.name}>
+                                  {m.name}
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              type="date"
+                              aria-label={`Sub-task ${idx + 1} due date`}
+                              value={item.dueDate || ''}
+                              onChange={(e) => {
+                                const next = list.map((c, i) =>
+                                  i === idx
+                                    ? { ...c, dueDate: e.target.value || undefined }
+                                    : c
+                                );
+                                setTaskForm({ ...taskForm, checklist: next });
+                              }}
+                              className="px-1.5 py-0.5 text-[11px] font-mono border border-[#E5E8EE] rounded bg-white text-slate-600"
+                            />
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => handleMoveChecklistItem(idx, -1)}
+                              aria-label="Move sub-task up"
+                              className="p-0.5 text-slate-400 hover:text-[#14263D] disabled:opacity-30"
+                            >
+                              <ArrowUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === list.length - 1}
+                              onClick={() => handleMoveChecklistItem(idx, 1)}
+                              aria-label="Move sub-task down"
+                              className="p-0.5 text-slate-400 hover:text-[#14263D] disabled:opacity-30"
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTaskForm({
+                                  ...taskForm,
+                                  checklist: list.filter((_, i) => i !== idx),
+                                })
+                              }
+                              className="p-0.5 text-slate-400 hover:text-rose-700"
+                              aria-label="Remove checklist item"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                    <input
+                      value={newChecklistItem}
+                      onChange={(e) => setNewChecklistItem(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddChecklistItem();
+                        }
+                      }}
+                      placeholder="Add sub-task step..."
+                      className="flex-1 min-w-[180px] px-3 py-1.5 text-xs border border-[#E5E8EE] rounded-md"
+                    />
+                    <select
+                      aria-label="New sub-task owner"
+                      value={newChecklistAssignee}
+                      onChange={(e) => setNewChecklistAssignee(e.target.value)}
+                      className="px-2 py-1.5 text-xs border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
+                    >
+                      <option value="">Owner (Optional)</option>
+                      {teamRoster.map((m) => (
+                        <option key={m.uid || m.name} value={m.name}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="date"
+                      aria-label="New sub-task due date"
+                      value={newChecklistDueDate}
+                      onChange={(e) => setNewChecklistDueDate(e.target.value)}
+                      className="px-2 py-1.5 text-xs font-mono border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddChecklistItem}
+                      className="px-3 py-1.5 bg-[#F5F1E8] text-xs font-medium rounded-md border border-[#C6A66B]/40 text-[#14263D] whitespace-nowrap"
+                    >
+                      Add Step
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+
+          {/* Task File-Handling Service: Documents, Project Briefs & Design Assets */}
+          <div className="pt-3 border-t border-[#E5E8EE] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#14263D]">
+                <Paperclip className="w-3.5 h-3.5 text-[#176B68]" />
+                <span>Documents, Project Briefs &amp; Design Assets</span>
+                <span className="font-mono text-slate-400 tabular-nums">
+                  ({(taskForm.attachments || []).length})
+                </span>
+              </div>
+
+              <div className="inline-flex p-0.5 bg-[#F7F8FA] border border-[#E5E8EE] rounded text-[11px]">
+                {(
+                  [
+                    ['upload', 'Upload File'],
+                    ['repository', 'Document Repo'],
+                    ['link', 'Design / Brief Link'],
+                  ] as const
+                ).map(([tabKey, tabLabel]) => (
+                  <button
+                    key={tabKey}
+                    type="button"
+                    onClick={() => {
+                      setAttachmentSourceTab(tabKey);
+                      setAttachmentError(null);
+                    }}
+                    className={`px-2 py-1 rounded font-medium transition-colors whitespace-nowrap ${
+                      attachmentSourceTab === tabKey
+                        ? 'bg-white text-[#14263D] shadow-xs'
+                        : 'text-slate-600 hover:text-[#14263D]'
+                    }`}
+                  >
+                    {tabLabel}
+                  </button>
                 ))}
               </div>
-            )}
-            <div className="flex gap-2">
-              <input
-                value={newChecklistItem}
-                onChange={(e) => setNewChecklistItem(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleAddChecklistItem();
-                  }
-                }}
-                placeholder="Add subtask step..."
-                className="flex-1 px-3 py-1.5 text-xs border border-[#E5E8EE] rounded-md"
-              />
-              <button
-                type="button"
-                onClick={handleAddChecklistItem}
-                className="px-3 py-1.5 bg-[#F5F1E8] text-xs font-medium rounded-md border border-[#C6A66B]/40 text-[#14263D]"
-              >
-                Add Step
-              </button>
             </div>
+
+            {attachmentError && (
+              <div className="p-2.5 rounded bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                {attachmentError}
+              </div>
+            )}
+
+            <div className="bg-[#F7F8FA] border border-[#E5E8EE] rounded-md p-3 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Asset Type
+                  </label>
+                  <select
+                    aria-label="Attachment category"
+                    value={attachmentCategory}
+                    onChange={(e) => setAttachmentCategory(e.target.value as TaskAttachmentCategory)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-[#E5E8EE] rounded bg-white text-[#14263D]"
+                  >
+                    <option value="Document">Document</option>
+                    <option value="Project Brief">Project Brief</option>
+                    <option value="Design Asset">Design Asset</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Attachment Note (optional)
+                  </label>
+                  <input
+                    value={attachmentNote}
+                    onChange={(e) => setAttachmentNote(e.target.value)}
+                    placeholder="e.g. v2 packaging dieline or Q4 brief"
+                    className="w-full px-2.5 py-1.5 text-xs border border-[#E5E8EE] rounded bg-white text-[#14263D]"
+                  />
+                </div>
+              </div>
+
+              {attachmentSourceTab === 'upload' && (
+                <div className="space-y-2">
+                  <input
+                    ref={taskFileInputRef}
+                    type="file"
+                    multiple
+                    accept={ACCEPTED_FILE_INPUT_ATTR}
+                    onChange={(e) => {
+                      if (e.target.files) void handleUploadTaskFiles(e.target.files);
+                      e.target.value = '';
+                    }}
+                    className="hidden"
+                  />
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setFileDropActive(true);
+                    }}
+                    onDragLeave={() => setFileDropActive(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setFileDropActive(false);
+                      if (e.dataTransfer.files?.length) {
+                        void handleUploadTaskFiles(e.dataTransfer.files);
+                      }
+                    }}
+                    className={`border border-dashed rounded-md px-3 py-4 text-center transition-colors ${
+                      fileDropActive
+                        ? 'border-[#176B68] bg-[#176B68]/5'
+                        : 'border-slate-300 bg-white'
+                    }`}
+                  >
+                    <div className="flex flex-col items-center gap-1.5">
+                      <Upload className="w-4 h-4 text-[#176B68]" />
+                      <div className="text-xs text-[#14263D]">
+                        Drag &amp; drop briefs, PDFs, spreadsheets, or artwork here, or{' '}
+                        <button
+                          type="button"
+                          disabled={uploadingFiles}
+                          onClick={() => taskFileInputRef.current?.click()}
+                          className="font-semibold text-[#176B68] hover:underline disabled:opacity-50"
+                        >
+                          {uploadingFiles ? 'Uploading...' : 'browse files'}
+                        </button>
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Max 5 MB per file · PDF, DOCX, XLSX, CSV, MD, PNG, JPG, WEBP, SVG, FIG, PSD, AI, ZIP
+                      </div>
+                    </div>
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={syncToRepo}
+                      onChange={(e) => setSyncToRepo(e.target.checked)}
+                      className="accent-[#176B68]"
+                    />
+                    <span>Also register uploaded file in Central Document Repository</span>
+                  </label>
+                </div>
+              )}
+
+              {attachmentSourceTab === 'repository' && (
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <select
+                    aria-label="Select Central Document Repository file"
+                    value={selectedRepoDocId}
+                    onChange={(e) => setSelectedRepoDocId(e.target.value)}
+                    className="flex-1 px-2.5 py-1.5 text-xs border border-[#E5E8EE] rounded bg-white text-[#14263D]"
+                  >
+                    {records.documents.length === 0 ? (
+                      <option value="">No documents in repository yet</option>
+                    ) : (
+                      records.documents.map((docItem) => (
+                        <option key={docItem.id} value={docItem.id}>
+                          {docItem.title} ({String(docItem.payload?.category || 'Document')})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={records.documents.length === 0}
+                    onClick={() => void handleAttachRepoDocument()}
+                    className="px-3 py-1.5 bg-[#14263D] text-white rounded text-xs font-medium hover:bg-[#1e3757] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    Attach Document
+                  </button>
+                </div>
+              )}
+
+              {attachmentSourceTab === 'link' && (
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <input
+                    value={linkTitle}
+                    onChange={(e) => setLinkTitle(e.target.value)}
+                    placeholder="Title (e.g. Figma Packaging V2)"
+                    className="sm:col-span-5 px-2.5 py-1.5 text-xs border border-[#E5E8EE] rounded bg-white"
+                  />
+                  <input
+                    type="url"
+                    value={linkUrl}
+                    onChange={(e) => setLinkUrl(e.target.value)}
+                    placeholder="https://www.figma.com/file/..."
+                    className="sm:col-span-5 px-2.5 py-1.5 text-xs border border-[#E5E8EE] rounded bg-white font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleAttachExternalLink()}
+                    className="sm:col-span-2 px-3 py-1.5 bg-[#14263D] text-white rounded text-xs font-medium hover:bg-[#1e3757] whitespace-nowrap"
+                  >
+                    Attach Link
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {(taskForm.attachments || []).length > 0 && (
+              <div className="divide-y divide-[#E5E8EE] border border-[#E5E8EE] rounded-md bg-white">
+                {(taskForm.attachments || []).map((att) => {
+                  const canPreview =
+                    att.sourceType === 'repository' ||
+                    (att.sourceType === 'upload' && isPreviewableImage(att.mimeType, att.name));
+                  const IconComp =
+                    att.sourceType === 'link'
+                      ? Link2
+                      : att.category === 'Design Asset' || isPreviewableImage(att.mimeType, att.name)
+                        ? ImageIcon
+                        : FileText;
+
+                  return (
+                    <div
+                      key={att.id}
+                      className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="flex items-start gap-2 min-w-0 flex-1">
+                        <IconComp className="w-3.5 h-3.5 text-[#176B68] shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="font-medium text-[#14263D] truncate">{att.name}</div>
+                          <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-[#176B68]">{att.category}</span>
+                            {att.sizeBytes > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums">
+                                  {formatFileSize(att.sizeBytes)}
+                                </span>
+                              </>
+                            )}
+                            <span aria-hidden="true">·</span>
+                            <span>{att.uploadedBy}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">
+                              {formatUKDate(att.uploadedAt)}
+                            </span>
+                            {att.notes && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="truncate max-w-[200px]">{att.notes}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {canPreview && (
+                          <button
+                            type="button"
+                            disabled={previewLoading}
+                            onClick={() => void handlePreviewAttachment(att)}
+                            className="inline-flex items-center gap-1 px-2 py-1 border border-[#E5E8EE] rounded text-[11px] text-[#14263D] hover:bg-[#F7F8FA]"
+                          >
+                            <Eye className="w-3 h-3" />
+                            <span>Preview</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadAttachment(att)}
+                          className="inline-flex items-center gap-1 px-2 py-1 border border-[#E5E8EE] rounded text-[11px] text-[#14263D] hover:bg-[#F7F8FA]"
+                        >
+                          {att.sourceType === 'link' ? (
+                            <>
+                              <ExternalLink className="w-3 h-3" />
+                              <span>Open</span>
+                            </>
+                          ) : (
+                            <>
+                              <Download className="w-3 h-3" />
+                              <span>Download</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Remove attachment ${att.name}`}
+                          onClick={() => void handleRemoveAttachment(att)}
+                          className="p-1 text-slate-400 hover:text-rose-700"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {editingTask && (
@@ -1452,13 +3278,54 @@ export function TeamTasksView() {
             </button>
             <button
               type="submit"
-              disabled={savingTask}
+              disabled={savingTask || uploadingFiles}
               className="px-4 py-2 text-xs bg-[#14263D] text-white rounded-md font-medium disabled:opacity-60"
             >
               {savingTask ? 'Saving...' : editingTask ? 'Update Task' : 'Save Task'}
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Task Attachment Preview Modal */}
+      <Modal
+        isOpen={Boolean(previewData)}
+        onClose={() => setPreviewData(null)}
+        title={previewData?.attachment.name || 'Attachment Preview'}
+        subtitle={
+          previewData
+            ? `${previewData.attachment.category} · Uploaded by ${previewData.attachment.uploadedBy}`
+            : undefined
+        }
+        maxWidth="lg"
+      >
+        {previewData && (
+          <div className="space-y-4">
+            {previewData.blobUrl ? (
+              <div className="bg-[#F7F8FA] border border-[#E5E8EE] rounded-md p-3 flex justify-center">
+                <img
+                  src={previewData.blobUrl}
+                  alt={previewData.attachment.name}
+                  className="max-h-[420px] rounded object-contain"
+                />
+              </div>
+            ) : (
+              <pre className="p-4 bg-[#F7F8FA] border border-[#E5E8EE] rounded-md text-xs text-[#14263D] whitespace-pre-wrap max-h-96 overflow-y-auto">
+                {previewData.textContent}
+              </pre>
+            )}
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#E5E8EE]">
+              <button
+                type="button"
+                onClick={() => void handleDownloadAttachment(previewData.attachment)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#14263D] text-white rounded-md text-xs font-medium"
+              >
+                <Download className="w-3.5 h-3.5 text-[#C6A66B]" />
+                <span>Download File</span>
+              </button>
+            </div>
+          </div>
+        )}
       </Modal>
 
       {/* Add Employee Roster Entry Modal (Admin only) */}
@@ -1509,6 +3376,154 @@ export function TeamTasksView() {
       </Modal>
 
       <CreateTeamAccountModal isOpen={accountModalOpen} onClose={() => setAccountModalOpen(false)} />
+
+      {/* New Project Modal */}
+      <Modal
+        isOpen={projectModalOpen}
+        onClose={() => setProjectModalOpen(false)}
+        title="Create Launch / Operational Project"
+        subtitle="Group tasks across workstreams and track milestones on the Gantt timeline"
+        maxWidth="md"
+      >
+        <form onSubmit={handleSaveProject} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Project Name *</label>
+            <input
+              required
+              value={projectForm.title}
+              onChange={(e) => setProjectForm({ ...projectForm, title: e.target.value })}
+              placeholder="e.g. Q1 TikTok Shop & Influencer Push"
+              className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Scope &amp; Objectives</label>
+            <textarea
+              rows={2}
+              value={projectForm.description}
+              onChange={(e) => setProjectForm({ ...projectForm, description: e.target.value })}
+              placeholder="Key deliverables, channels, or target SKUs..."
+              className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
+            />
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Start Date</label>
+              <input
+                type="date"
+                value={projectForm.startDate}
+                onChange={(e) => setProjectForm({ ...projectForm, startDate: e.target.value })}
+                className="w-full px-2.5 py-2 text-xs border border-[#E5E8EE] rounded-md font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Target End</label>
+              <input
+                type="date"
+                value={projectForm.endDate}
+                onChange={(e) => setProjectForm({ ...projectForm, endDate: e.target.value })}
+                className="w-full px-2.5 py-2 text-xs border border-[#E5E8EE] rounded-md font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Budget (£)</label>
+              <input
+                type="number"
+                min={0}
+                value={projectForm.budgetGbp}
+                onChange={(e) => setProjectForm({ ...projectForm, budgetGbp: Number(e.target.value) })}
+                className="w-full px-2.5 py-2 text-xs border border-[#E5E8EE] rounded-md font-mono"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-3 border-t border-[#E5E8EE]">
+            <button
+              type="button"
+              onClick={() => setProjectModalOpen(false)}
+              className="px-4 py-2 text-xs border border-[#E5E8EE] rounded-md"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingProject}
+              className="px-4 py-2 text-xs bg-[#14263D] text-white rounded-md font-medium disabled:opacity-60"
+            >
+              {savingProject ? 'Creating...' : 'Create Project'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Live Toast Alerts for Sub-task Additions & Status Changes */}
+      {toasts.length > 0 && (
+        <div
+          aria-live="polite"
+          aria-label="Task notifications"
+          className="fixed bottom-4 right-4 z-50 w-[min(380px,calc(100vw-2rem))] space-y-2"
+        >
+          {toasts.map((toast) => {
+            const targetTask = toast.taskId
+              ? records.tasks.find((t) => t.id === toast.taskId)
+              : undefined;
+            const label =
+              toast.kind === 'subtask'
+                ? 'Sub-task Added'
+                : toast.kind === 'status'
+                  ? 'Status Update'
+                  : 'Task Assigned';
+
+            return (
+              <div
+                key={toast.id}
+                role="status"
+                className="bg-white border border-[#C6A66B]/70 rounded-lg shadow-lg p-3.5 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {toast.kind === 'subtask' ? (
+                      <CheckSquare className="w-3.5 h-3.5 text-[#176B68] shrink-0" />
+                    ) : (
+                      <Bell className="w-3.5 h-3.5 text-[#C6A66B] shrink-0" />
+                    )}
+                    <span className="font-semibold text-[#176B68] whitespace-nowrap">
+                      {label}
+                    </span>
+                    <span className="text-slate-300" aria-hidden="true">·</span>
+                    <span className="text-slate-500 truncate">{toast.department}</span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Dismiss notification"
+                    onClick={() => dismissToast(toast.id)}
+                    className="p-0.5 text-slate-400 hover:text-[#14263D] shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="font-semibold text-[#14263D] mt-1 truncate">{toast.title}</div>
+                <p className="text-slate-600 mt-0.5 leading-snug">{toast.message}</p>
+
+                {targetTask && (
+                  <div className="mt-2 pt-2 border-t border-[#E5E8EE] flex items-center justify-end gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        openEditTask(targetTask);
+                        dismissToast(toast.id);
+                      }}
+                      className="text-[11px] font-medium text-[#176B68] hover:underline"
+                    >
+                      Open Task
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

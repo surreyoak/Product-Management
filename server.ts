@@ -13,6 +13,117 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+
+const TASK_UPLOAD_DIR = path.resolve(__dirname, 'uploads', 'task-attachments');
+const MAX_TASK_UPLOAD_BYTES = 5 * 1024 * 1024;
+const BOOTSTRAP_ADMIN_EMAILS = ['surreyoaklandscapes@gmail.com', 'abdul.cute33@gmail.com'];
+const ALLOWED_TASK_EXTENSIONS: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.csv': 'text/csv',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'application/octet-stream',
+  '.fig': 'application/octet-stream',
+  '.psd': 'application/octet-stream',
+  '.ai': 'application/postscript',
+  '.zip': 'application/zip',
+};
+const UUID_V4_REGEX = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
+function resolveConfinedUploadPath(fileName: string): string {
+  const safeBase = path.basename(fileName);
+  const resolved = path.resolve(TASK_UPLOAD_DIR, safeBase);
+  if (!resolved.startsWith(TASK_UPLOAD_DIR + path.sep)) {
+    throw new Error('Invalid storage path');
+  }
+  return resolved;
+}
+
+function sanitizeDownloadFilename(name: string): string {
+  return path.basename(name).replace(/[\r\n"\\/]+/g, '_').slice(0, 180) || 'attachment';
+}
+
+app.post(
+  '/api/task-files/upload',
+  express.json({ limit: '8mb' }),
+  requireFirebaseAuth,
+  (req: AuthedRequest, res) => {
+    try {
+      const { fileName, dataBase64 } = (req.body || {}) as {
+        fileName?: unknown;
+        mimeType?: unknown;
+        dataBase64?: unknown;
+      };
+
+      if (typeof fileName !== 'string' || !fileName.trim()) {
+        return res.status(400).json({ error: 'A valid file name is required.' });
+      }
+      if (typeof dataBase64 !== 'string' || !dataBase64.trim()) {
+        return res.status(400).json({ error: 'File content is required.' });
+      }
+
+      const cleanOriginalName = sanitizeDownloadFilename(fileName.trim());
+      const ext = path.extname(cleanOriginalName).toLowerCase();
+      const safeMime = ALLOWED_TASK_EXTENSIONS[ext];
+      if (!safeMime) {
+        return res.status(400).json({ error: `Unsupported file extension: ${ext || 'none'}` });
+      }
+
+      const buffer = Buffer.from(dataBase64, 'base64');
+      if (buffer.length === 0) {
+        return res.status(400).json({ error: 'Uploaded file is empty.' });
+      }
+      if (buffer.length > MAX_TASK_UPLOAD_BYTES) {
+        return res.status(413).json({ error: 'File exceeds the 5 MB attachment limit.' });
+      }
+
+      fs.mkdirSync(TASK_UPLOAD_DIR, { recursive: true });
+      const fileId = crypto.randomUUID();
+      const storedName = `${fileId}${ext}`;
+      const filePath = resolveConfinedUploadPath(storedName);
+      const metaPath = resolveConfinedUploadPath(`${fileId}.meta.json`);
+      const uploadedAt = new Date().toISOString();
+
+      fs.writeFileSync(filePath, buffer);
+      fs.writeFileSync(
+        metaPath,
+        JSON.stringify({
+          fileId,
+          storedName,
+          originalName: cleanOriginalName,
+          mimeType: safeMime,
+          sizeBytes: buffer.length,
+          uploadedByUid: req.authUser?.uid || '',
+          uploadedByEmail: req.authUser?.email || '',
+          uploadedAt,
+        }),
+        'utf8'
+      );
+
+      return res.status(201).json({
+        fileId,
+        name: cleanOriginalName,
+        mimeType: safeMime,
+        sizeBytes: buffer.length,
+        uploadedAt,
+      });
+    } catch (err) {
+      console.error('Task file upload error:', err);
+      return res.status(500).json({ error: 'Could not store uploaded task attachment.' });
+    }
+  }
+);
+
 app.use(express.json({ limit: '2mb' }));
 
 // Cached Google x509 certs for Firebase ID token verification
@@ -182,6 +293,77 @@ app.get('/api/integrations/status', requireFirebaseAuth, (_req, res) => {
       'Transactional Email Service': Boolean(process.env.SMTP_HOST || process.env.RESEND_API_KEY),
     },
   });
+});
+
+app.get('/api/task-files/:fileId', requireFirebaseAuth, (req, res) => {
+  try {
+    const fileId = String(req.params.fileId || '').trim();
+    if (!UUID_V4_REGEX.test(fileId)) {
+      return res.status(400).json({ error: 'Invalid attachment identifier.' });
+    }
+    const metaPath = resolveConfinedUploadPath(`${fileId}.meta.json`);
+    if (!fs.existsSync(metaPath)) {
+      return res.status(404).json({ error: 'Attachment file not found on storage.' });
+    }
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+      storedName: string;
+      originalName: string;
+      mimeType: string;
+    };
+    const filePath = resolveConfinedUploadPath(meta.storedName);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Attachment binary missing from storage.' });
+    }
+
+    const safeName = sanitizeDownloadFilename(meta.originalName || 'attachment');
+    const isSafeInlineRaster =
+      req.query.inline === '1' &&
+      ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(meta.mimeType);
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'");
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `${isSafeInlineRaster ? 'inline' : 'attachment'}; filename="${safeName}"`
+    );
+    return res.send(fs.readFileSync(filePath));
+  } catch (err) {
+    console.error('Task file download error:', err);
+    return res.status(500).json({ error: 'Unable to retrieve task attachment.' });
+  }
+});
+
+app.delete('/api/task-files/:fileId', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  try {
+    const fileId = String(req.params.fileId || '').trim();
+    if (!UUID_V4_REGEX.test(fileId)) {
+      return res.status(400).json({ error: 'Invalid attachment identifier.' });
+    }
+    const metaPath = resolveConfinedUploadPath(`${fileId}.meta.json`);
+    if (!fs.existsSync(metaPath)) {
+      return res.status(200).json({ deleted: false });
+    }
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+      storedName: string;
+      uploadedByUid?: string;
+    };
+    const isBootstrapAdmin = BOOTSTRAP_ADMIN_EMAILS.includes(
+      (req.authUser?.email || '').trim().toLowerCase()
+    );
+    if (meta.uploadedByUid && meta.uploadedByUid !== req.authUser?.uid && !isBootstrapAdmin) {
+      return res.status(403).json({ error: 'Only the uploader or an administrator can delete this stored file.' });
+    }
+
+    const filePath = resolveConfinedUploadPath(meta.storedName);
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+    return res.json({ deleted: true });
+  } catch (err) {
+    console.error('Task file delete error:', err);
+    return res.status(500).json({ error: 'Unable to delete task attachment.' });
+  }
 });
 
 app.post('/api/ai/agent', requireFirebaseAuth, async (req: AuthedRequest, res) => {

@@ -435,6 +435,32 @@ export interface FinancialTxPayload {
   reference: string;
 }
 
+export type TaskAttachmentCategory = 'Document' | 'Project Brief' | 'Design Asset';
+
+export interface TaskAttachment {
+  id: string;
+  name: string;
+  category: TaskAttachmentCategory;
+  sourceType: 'upload' | 'repository' | 'link';
+  mimeType: string;
+  sizeBytes: number;
+  fileId?: string;
+  repositoryDocId?: string;
+  externalUrl?: string;
+  uploadedBy: string;
+  uploadedByUid?: string;
+  uploadedAt: string;
+  notes?: string;
+}
+
+export interface TaskChecklistItem {
+  id?: string;
+  label: string;
+  done: boolean;
+  assignee?: string;
+  dueDate?: string;
+}
+
 export interface TaskPayload {
   description: string;
   department: DepartmentName;
@@ -449,8 +475,10 @@ export interface TaskPayload {
   deadline: string;
   estimatedHours: number;
   actualHours: number;
-  checklist: Array<{ label: string; done: boolean }>;
+  checklist: TaskChecklistItem[];
   comments: Array<{ author: string; date: string; text: string }>;
+  attachments?: TaskAttachment[];
+  dependsOnTaskIds?: string[];
   completionNotes?: string;
 }
 
