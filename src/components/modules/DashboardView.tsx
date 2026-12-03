@@ -25,6 +25,7 @@ import {
   ChevronUp,
   Download,
   Filter,
+  Lock,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -59,6 +60,11 @@ import { calculateReorderQuantity } from '../../lib/scoring';
 import { SocialPostPayload, SocialTaskTracker } from './SocialTaskTracker';
 import { DailyStandupSection } from './DailyStandupSection';
 import { buildTeamRoster, isTaskAssignedToUser } from '../../lib/teamRoster';
+import {
+  getExplicitTaskDependencies,
+  isTaskStartBlocked,
+  validateStatusAgainstDependencies,
+} from '../../lib/taskDependencies';
 
 type DatePreset = 'Today' | '7D' | '30D' | '90D' | 'This Month' | 'This Year' | 'All Time' | 'Custom';
 type ChartGranularity = 'monthly' | 'daily';
@@ -166,22 +172,64 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
   const [quickTab, setQuickTab] = useState<QuickEntryTab>('order');
   const [quickSaving, setQuickSaving] = useState<boolean>(false);
   const [quickError, setQuickError] = useState<string | null>(null);
+  const [dashboardTaskError, setDashboardTaskError] = useState<string | null>(null);
   const [selectedOrder, setSelectedOrder] = useState<WorkspaceRecord<OrderPayload> | null>(null);
   const [queueModalOpen, setQueueModalOpen] = useState<boolean>(false);
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
 
-  // Quick Entry Form States
+  // Live SKU catalog options merged from Inventory, Amazon Listings, and Product Dev
+  const liveProductCatalog = useMemo(() => {
+    const map = new Map<
+      string,
+      { sku: string; productName: string; priceGbp: number; unitCostGbp: number }
+    >();
+    records.inventory.forEach((inv) => {
+      const p = inv.payload as InventoryPayload;
+      if (!p?.sku) return;
+      map.set(p.sku, {
+        sku: p.sku,
+        productName: inv.title,
+        priceGbp: 0,
+        unitCostGbp: Number(p.unitCostGbp || 0),
+      });
+    });
+    records.amazon_listings.forEach((lst) => {
+      const p = lst.payload as { sku?: string; priceGbp?: number };
+      if (!p?.sku) return;
+      const existing = map.get(p.sku);
+      map.set(p.sku, {
+        sku: p.sku,
+        productName: existing?.productName || lst.title,
+        priceGbp: Number(p.priceGbp || existing?.priceGbp || 0),
+        unitCostGbp: existing?.unitCostGbp || 0,
+      });
+    });
+    records.product_development.forEach((pd) => {
+      const p = pd.payload as { sku?: string; targetSellingPriceGbp?: number; targetCostGbp?: number };
+      if (!p?.sku) return;
+      const existing = map.get(p.sku);
+      map.set(p.sku, {
+        sku: p.sku,
+        productName: existing?.productName || pd.title,
+        priceGbp: existing?.priceGbp || Number(p.targetSellingPriceGbp || 0),
+        unitCostGbp: existing?.unitCostGbp || Number(p.targetCostGbp || 0),
+      });
+    });
+    return Array.from(map.values());
+  }, [records.inventory, records.amazon_listings, records.product_development]);
+
+  // Quick Entry Form States (hydrated dynamically on modal open)
   const [orderForm, setOrderForm] = useState({
     orderRef: `ORD-${Math.floor(100000 + Math.random() * 900000)}`,
     channel: 'Amazon UK FBA' as OrderPayload['channel'],
     customerName: '',
-    sku: 'INH-MVG-060',
-    productName: 'Adult Multivitamin Gummies',
+    sku: '',
+    productName: '',
     quantity: 1,
-    grossAmountGbp: 18.99,
-    platformFeeGbp: 2.85,
-    fulfilmentFeeGbp: 2.9,
-    cogsGbp: 4.1,
+    grossAmountGbp: 0,
+    platformFeeGbp: 0,
+    fulfilmentFeeGbp: 0,
+    cogsGbp: 0,
     vatRatePct: 20,
     orderDate: toIsoDate(new Date()),
     paymentStatus: 'Paid' as OrderPayload['paymentStatus'],
@@ -193,7 +241,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
     type: 'Income',
     description: '',
     channel: 'Amazon UK FBA',
-    sku: 'INH-MVG-060',
+    sku: '',
     amountGbp: 0,
     vatTreatment: 'Standard 20%',
     reference: '',
@@ -205,6 +253,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
     assignedTo: string;
     assignedToUid?: string;
     assignedToRole?: string;
+    projectId: string;
     priority: TaskPayload['priority'];
     deadline: string;
     description: string;
@@ -214,6 +263,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
     assignedTo: profile?.fullName || 'Team Member',
     assignedToUid: profile?.uid,
     assignedToRole: profile?.role,
+    projectId: '',
     priority: 'High',
     deadline: toIsoDate(new Date(Date.now() + 5 * 86400000)),
     description: '',
@@ -792,9 +842,93 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
     });
   };
 
+  const openQuickModal = (preferredTab?: QuickEntryTab) => {
+    const resolvedTab: QuickEntryTab =
+      preferredTab ||
+      (!canAccessModule('orders') && !canAccessModule('finance') ? 'task' : 'order');
+    const firstItem = liveProductCatalog[0];
+    setQuickError(null);
+    setQuickTab(resolvedTab);
+    if (firstItem) {
+      setOrderForm((prev) => ({
+        ...prev,
+        sku: prev.sku || firstItem.sku,
+        productName: prev.productName || firstItem.productName,
+        grossAmountGbp: prev.grossAmountGbp || firstItem.priceGbp || 18.99,
+        cogsGbp: prev.cogsGbp || firstItem.unitCostGbp || 0,
+      }));
+      setTxForm((prev) => ({
+        ...prev,
+        sku: prev.sku || firstItem.sku,
+      }));
+    }
+    const defaultMember =
+      teamRoster.find((m) => m.isCurrentUser) ||
+      teamRoster[0];
+    setTaskForm((prev) => ({
+      ...prev,
+      assignedTo: defaultMember?.name || profile?.fullName || prev.assignedTo,
+      assignedToUid: defaultMember?.uid || profile?.uid,
+      assignedToRole: defaultMember?.role || profile?.role,
+      department:
+        defaultMember && (DEPARTMENTS as string[]).includes(String(defaultMember.department))
+          ? (defaultMember.department as DepartmentName)
+          : prev.department,
+      projectId: prev.projectId || launchProjectRecord?.id || records.projects[0]?.id || '',
+    }));
+    setQuickModalOpen(true);
+  };
+
   const handleToggleTaskComplete = async (task: WorkspaceRecord<TaskPayload>) => {
     const nextStatus = task.status === 'Completed' ? 'In Progress' : 'Completed';
+    const depCheck = validateStatusAgainstDependencies(
+      task.title,
+      nextStatus,
+      getExplicitTaskDependencies(task),
+      records.tasks,
+      (item) => item.status
+    );
+    if (!depCheck.allowed) {
+      setDashboardTaskError(depCheck.reason);
+      return;
+    }
+    setDashboardTaskError(null);
+    const prevStatus = task.status;
     await updateRecord('tasks', task.id, { status: nextStatus });
+
+    const p = task.payload as TaskPayload;
+    const actorName = profile?.fullName || profile?.email || 'Team Member';
+    await pushNotification({
+      title: `Status Changed: ${task.title}`,
+      message: `Assigned to ${p.assignedTo} · ${actorName} updated status from ${prevStatus} to ${nextStatus}.`,
+      type: 'Task Status Change',
+      department: p.department,
+      linkModule: 'team-tasks',
+    });
+
+    if (nextStatus === 'Completed') {
+      const statusLookup = (item: WorkspaceRecord<TaskPayload>) =>
+        item.id === task.id ? 'Completed' : item.status;
+      const unblockedDownstream = records.tasks.filter((candidate) => {
+        if (candidate.id === task.id) return false;
+        if (candidate.status === 'Completed' || candidate.status === 'Cancelled') return false;
+        const deps = getExplicitTaskDependencies(candidate);
+        if (!deps.some((d) => d.predecessorTaskId === task.id && d.enforceBlocking !== false)) {
+          return false;
+        }
+        return !isTaskStartBlocked(candidate, records.tasks, statusLookup);
+      });
+      for (const downstream of unblockedDownstream) {
+        const dp = downstream.payload as TaskPayload;
+        await pushNotification({
+          title: `Task Unblocked: ${downstream.title}`,
+          message: `Assigned to ${dp.assignedTo} · Predecessor "${task.title}" completed — ready to start.`,
+          type: 'Task Status Change',
+          department: dp.department,
+          linkModule: 'team-tasks',
+        });
+      }
+    }
   };
 
   const handleQuickApprovalDecision = async (id: string, decision: 'Approved' | 'Rejected') => {
@@ -876,7 +1010,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
           assignedToRole: taskForm.assignedToRole || matchedMember?.role,
           createdBy: profile?.fullName || profile?.email || 'Executive',
           createdByUid: firebaseUser?.uid || profile?.uid,
-          projectId: launchProjectRecord?.id || 'inhire-uk-launch-2026-2027',
+          projectId: taskForm.projectId || launchProjectRecord?.id || records.projects[0]?.id || 'inhire-uk-launch-2026-2027',
           priority: taskForm.priority,
           startDate: toIsoDate(new Date()),
           deadline: taskForm.deadline,
@@ -1087,13 +1221,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             type="button"
-            onClick={() => {
-              setQuickError(null);
-              if (!canAccessModule('orders') && !canAccessModule('finance')) {
-                setQuickTab('task');
-              }
-              setQuickModalOpen(true);
-            }}
+            onClick={() => openQuickModal()}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#176B68]/30 bg-[#176B68]/5 rounded-md text-xs font-medium text-[#176B68] hover:bg-[#176B68]/10 transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -1668,10 +1796,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
                 </p>
                 <button
                   type="button"
-                  onClick={() => {
-                    setQuickTab('transaction');
-                    setQuickModalOpen(true);
-                  }}
+                  onClick={() => openQuickModal('transaction')}
                   className="px-3.5 py-2 text-xs font-medium bg-[#14263D] text-white rounded-md"
                 >
                   Log Financial Entry Now
@@ -1774,10 +1899,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
                 <p className="text-xs text-slate-500">No orders recorded in selected date window.</p>
                 <button
                   type="button"
-                  onClick={() => {
-                    setQuickTab('order');
-                    setQuickModalOpen(true);
-                  }}
+                  onClick={() => openQuickModal('order')}
                   className="px-3.5 py-2 text-xs font-medium border border-[#E5E8EE] text-[#14263D] rounded-md hover:bg-[#F7F8FA]"
                 >
                   Log First Order
@@ -2065,10 +2187,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
               <p className="text-xs text-slate-400">No orders match this filter.</p>
               <button
                 type="button"
-                onClick={() => {
-                  setQuickTab('order');
-                  setQuickModalOpen(true);
-                }}
+                onClick={() => openQuickModal('order')}
                 className="text-xs font-medium text-[#176B68] hover:underline"
               >
                 + Log Order
@@ -2167,11 +2286,7 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
               </select>
               <button
                 type="button"
-                onClick={() => {
-                  setQuickError(null);
-                  setQuickTab('task');
-                  setQuickModalOpen(true);
-                }}
+                onClick={() => openQuickModal('task')}
                 className="text-xs font-medium text-[#14263D] hover:text-[#176B68] inline-flex items-center gap-0.5 whitespace-nowrap"
               >
                 <Plus className="w-3 h-3" />
@@ -2186,15 +2301,27 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
               </button>
             </div>
           </div>
+          {dashboardTaskError && (
+            <div className="mt-2.5 p-2 rounded bg-amber-50 border border-amber-300 text-[11px] text-amber-900 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5">
+                <Lock className="w-3 h-3 shrink-0" />
+                <span>{dashboardTaskError}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setDashboardTaskError(null)}
+                className="font-medium hover:underline shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           {displayedTasks.length === 0 ? (
             <div className="py-6 text-center space-y-2">
               <p className="text-xs text-slate-400">No tasks match this deadline filter.</p>
               <button
                 type="button"
-                onClick={() => {
-                  setQuickTab('task');
-                  setQuickModalOpen(true);
-                }}
+                onClick={() => openQuickModal('task')}
                 className="text-xs font-medium text-[#176B68] hover:underline"
               >
                 + Assign Task
@@ -2205,21 +2332,27 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
               {displayedTasks.slice(0, 5).map((t) => {
                 const tp = t.payload as TaskPayload;
                 const isOverdue = Boolean(tp.deadline) && tp.deadline < toIsoDate(new Date());
+                const isBlocked = isTaskStartBlocked(t, records.tasks, (item) => item.status);
                 return (
                   <div key={t.id} className="py-2.5 flex items-center justify-between gap-2.5">
                     <button
                       type="button"
                       onClick={() => void handleToggleTaskComplete(t as WorkspaceRecord<TaskPayload>)}
-                      title="Mark task completed"
+                      title={isBlocked ? 'Blocked by incomplete predecessor task' : 'Mark task completed'}
                       aria-label={`Complete ${t.title}`}
-                      className="w-4 h-4 rounded border border-slate-300 hover:border-[#176B68] flex items-center justify-center shrink-0 text-transparent hover:text-[#176B68] transition-colors"
+                      className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors ${
+                        isBlocked
+                          ? 'border-amber-400 bg-amber-50 text-amber-700'
+                          : 'border-slate-300 hover:border-[#176B68] text-transparent hover:text-[#176B68]'
+                      }`}
                     >
-                      <Check className="w-3 h-3" />
+                      {isBlocked ? <Lock className="w-2.5 h-2.5" /> : <Check className="w-3 h-3" />}
                     </button>
                     <div className="min-w-0 flex-1">
                       <div className="font-medium text-[#14263D] truncate">{t.title}</div>
                       <div className="text-slate-500 truncate">
                         {tp.department} · {tp.assignedTo}
+                        {isBlocked ? ' · Blocked by predecessor' : ''}
                       </div>
                     </div>
                     <span
@@ -2299,12 +2432,43 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
                   <option value="TikTok Shop">TikTok Shop</option>
                 </select>
               </div>
+              {liveProductCatalog.length > 0 && (
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-700 mb-1">Select Live Product SKU</label>
+                  <select
+                    value={
+                      liveProductCatalog.some((c) => c.sku === orderForm.sku) ? orderForm.sku : '__custom__'
+                    }
+                    onChange={(e) => {
+                      const picked = liveProductCatalog.find((c) => c.sku === e.target.value);
+                      if (!picked) return;
+                      const qty = Math.max(1, Number(orderForm.quantity || 1));
+                      setOrderForm((prev) => ({
+                        ...prev,
+                        sku: picked.sku,
+                        productName: picked.productName,
+                        grossAmountGbp: picked.priceGbp > 0 ? Number((picked.priceGbp * qty).toFixed(2)) : prev.grossAmountGbp,
+                        cogsGbp: picked.unitCostGbp > 0 ? Number((picked.unitCostGbp * qty).toFixed(2)) : prev.cogsGbp,
+                      }));
+                    }}
+                    className="w-full px-3 py-2 border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
+                  >
+                    <option value="__custom__">Custom Product / Manual Entry</option>
+                    {liveProductCatalog.map((item) => (
+                      <option key={item.sku} value={item.sku}>
+                        {item.sku} — {item.productName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div>
                 <label className="block font-medium text-slate-700 mb-1">Product Name *</label>
                 <input
                   required
                   value={orderForm.productName}
                   onChange={(e) => setOrderForm({ ...orderForm, productName: e.target.value })}
+                  placeholder="Enter SKU product title..."
                   className="w-full px-3 py-2 border border-[#E5E8EE] rounded-md"
                 />
               </div>
@@ -2552,6 +2716,22 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
                   className="w-full px-3 py-2 border border-[#E5E8EE] rounded-md font-mono"
                 />
               </div>
+              {records.projects.length > 0 && (
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-700 mb-1">Project</label>
+                  <select
+                    value={taskForm.projectId || records.projects[0]?.id || ''}
+                    onChange={(e) => setTaskForm({ ...taskForm, projectId: e.target.value })}
+                    className="w-full px-3 py-2 border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
+                  >
+                    {records.projects.map((proj) => (
+                      <option key={proj.id} value={proj.id}>
+                        {proj.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="sm:col-span-2">
                 <label className="block font-medium text-slate-700 mb-1">Task Brief / Notes</label>
                 <textarea

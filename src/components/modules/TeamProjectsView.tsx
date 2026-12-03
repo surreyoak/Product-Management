@@ -7,6 +7,7 @@ import {
   Bell,
   Calendar,
   Check,
+  CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronRight,
@@ -19,10 +20,13 @@ import {
   GripVertical,
   Image as ImageIcon,
   Link2,
+  Lock,
   Minus,
   Paperclip,
+  Pencil,
   Plus,
   Trash2,
+  Unlock,
   Upload,
   UserCheck,
   UserPlus,
@@ -40,6 +44,7 @@ import {
   TaskAttachment,
   TaskAttachmentCategory,
   TaskChecklistItem,
+  TaskDependency,
   TaskPayload,
   WorkspaceRecord,
 } from '../../types/erp';
@@ -65,8 +70,18 @@ import {
   uploadTaskFile,
 } from '../../lib/taskFileService';
 import {
+  addDaysIso,
+  DEPENDENCY_GUARDED_STATUSES,
+  estimateDurationDaysFromHours,
+  getExplicitTaskDependencies,
   getNormalizedTaskDates,
   getTaskDependencies,
+  hasFinishToStartConflict,
+  isTaskStartBlocked,
+  normalizeDependencyLists,
+  resolveTaskDependencies,
+  suggestOptimalTaskSchedule,
+  validateStatusAgainstDependencies,
   wouldCreateDependencyCycle,
 } from '../../lib/taskDependencies';
 import { TaskGanttTimeline } from './TaskGanttTimeline';
@@ -242,7 +257,7 @@ export function TeamTasksView() {
     effectiveRole === 'Super Admin' || effectiveRole === 'Business Manager';
 
   const [viewMode, setViewMode] = useState<'kanban' | 'list' | 'gantt' | 'projects' | 'employees'>('kanban');
-  const [filterScope, setFilterScope] = useState<'all' | 'mine' | 'created' | 'overdue'>('all');
+  const [filterScope, setFilterScope] = useState<'all' | 'mine' | 'created' | 'overdue' | 'blocked'>('all');
   const [deptFilter, setDeptFilter] = useState<string>('All');
   const [memberFilter, setMemberFilter] = useState<string>('All');
   const [priorityFilter, setPriorityFilter] = useState<'All' | TaskPriorityLevel>('All');
@@ -297,10 +312,18 @@ export function TeamTasksView() {
   const [previewLoading, setPreviewLoading] = useState(false);
 
   const [empModalOpen, setEmpModalOpen] = useState(false);
+  const [editingEmpId, setEditingEmpId] = useState<string | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const [editingProject, setEditingProject] = useState<WorkspaceRecord<ProjectPayload> | null>(null);
   const [savingProject, setSavingProject] = useState(false);
+  const [milestoneModalOpen, setMilestoneModalOpen] = useState(false);
+  const [milestoneProject, setMilestoneProject] = useState<WorkspaceRecord<ProjectPayload> | null>(null);
+  const [editingMilestoneId, setEditingMilestoneId] = useState<string | null>(null);
+  const [savingMilestone, setSavingMilestone] = useState(false);
+  const [savingComment, setSavingComment] = useState(false);
   const [newDependencyId, setNewDependencyId] = useState('');
+  const [newDependencyEnforce, setNewDependencyEnforce] = useState(true);
 
   // Task Notification & Toast Alert System
   const [toasts, setToasts] = useState<TaskToastAlert[]>([]);
@@ -316,6 +339,16 @@ export function TeamTasksView() {
     startDate: toIsoToday(0),
     endDate: toIsoToday(45),
     budgetGbp: 5000,
+    status: 'In Progress',
+  });
+  const [milestoneForm, setMilestoneForm] = useState<Omit<ProjectMilestone, 'id'>>({
+    name: '',
+    windowLabel: 'Phase 1',
+    startDate: toIsoToday(0),
+    endDate: toIsoToday(14),
+    owner: '',
+    progressPct: 0,
+    status: 'Not Started',
   });
 
   useEffect(() => {
@@ -544,10 +577,12 @@ export function TeamTasksView() {
     comments: [],
     attachments: [],
     dependsOnTaskIds: [],
+    dependencies: [],
     completionNotes: '',
   });
 
   const [customAssigneeMode, setCustomAssigneeMode] = useState(false);
+  const [datesManuallyEdited, setDatesManuallyEdited] = useState(false);
 
   const [empForm, setEmpForm] = useState({
     fullName: '',
@@ -557,7 +592,7 @@ export function TeamTasksView() {
     reportingManager: 'Business Manager',
   });
 
-  // Workload summary per current team member (shows assigned vs self-created & open/done)
+  // Workload summary per current team member (shows assigned vs self-created, open/done, & logged hours)
   const memberWorkload = useMemo(() => {
     return teamRoster.map((member) => {
       const assigned = records.tasks.filter((t) =>
@@ -572,25 +607,72 @@ export function TeamTasksView() {
         if (member.uid && p.createdByUid === member.uid) return true;
         return (p.createdBy || '').trim().toLowerCase() === member.name.trim().toLowerCase();
       }).length;
+      const hoursLogged = Math.round(
+        assigned.reduce((s, t) => s + parseHoursInput((t.payload as TaskPayload).actualHours), 0) * 100
+      ) / 100;
+      const employeeRecord = records.employees.find(
+        (emp) => emp.title.trim().toLowerCase() === member.name.trim().toLowerCase()
+      );
       return {
         member,
         total: assigned.length,
         openCount,
         doneCount,
         selfAdded,
+        hoursLogged,
+        employeeRecord,
       };
     });
-  }, [teamRoster, records.tasks]);
+  }, [teamRoster, records.tasks, records.employees]);
 
   const getEffectiveStatus = (t: WorkspaceRecord<TaskPayload>) =>
     optimisticStatuses[t.id] ?? t.status;
 
+  const modalScheduleSuggestion = useMemo(() => {
+    const normalized = normalizeDependencyLists(
+      taskForm.dependencies,
+      taskForm.dependsOnTaskIds,
+      editingTask?.id
+    );
+    return suggestOptimalTaskSchedule({
+      taskId: editingTask?.id,
+      status: taskForm.status,
+      startDate: taskForm.startDate,
+      deadline: taskForm.deadline,
+      estimatedHours: taskForm.estimatedHours,
+      dependencies: normalized.dependencies,
+      allTasks: records.tasks,
+      todayIso: toIsoToday(0),
+      getEffectiveStatus: (item) => optimisticStatuses[item.id] ?? item.status,
+    });
+  }, [
+    taskForm.dependencies,
+    taskForm.dependsOnTaskIds,
+    taskForm.status,
+    taskForm.startDate,
+    taskForm.deadline,
+    taskForm.estimatedHours,
+    editingTask?.id,
+    records.tasks,
+    optimisticStatuses,
+  ]);
+
+  const blockedTasksCount = useMemo(
+    () =>
+      records.tasks.filter((t) =>
+        isTaskStartBlocked(t, records.tasks, (item) => optimisticStatuses[item.id] ?? item.status)
+      ).length,
+    [records.tasks, optimisticStatuses]
+  );
+
   const filteredTasks = useMemo(() => {
     const today = toIsoToday(0);
+    const resolveStatus = (item: WorkspaceRecord<TaskPayload>) =>
+      optimisticStatuses[item.id] ?? item.status;
     return records.tasks
       .filter((t) => {
         const p = t.payload as TaskPayload;
-        const effectiveStatus = optimisticStatuses[t.id] ?? t.status;
+        const effectiveStatus = resolveStatus(t);
         if (deptFilter !== 'All' && p.department !== deptFilter) return false;
         if (priorityFilter !== 'All' && normalizePriority(p.priority) !== priorityFilter) {
           return false;
@@ -612,6 +694,12 @@ export function TeamTasksView() {
         if (
           filterScope === 'overdue' &&
           (p.deadline >= today || effectiveStatus === 'Completed' || effectiveStatus === 'Cancelled')
+        ) {
+          return false;
+        }
+        if (
+          filterScope === 'blocked' &&
+          !isTaskStartBlocked(t, records.tasks, resolveStatus)
         ) {
           return false;
         }
@@ -684,8 +772,10 @@ export function TeamTasksView() {
     setActualHoursDraft(null);
     setModalSubtaskHoursDrafts({});
     setNewDependencyId('');
+    setNewDependencyEnforce(true);
     setNewComment('');
     setCustomAssigneeMode(false);
+    setDatesManuallyEdited(false);
     setTaskForm({
       title: '',
       status: presetStatus,
@@ -706,6 +796,7 @@ export function TeamTasksView() {
       comments: [],
       attachments: [],
       dependsOnTaskIds: [],
+      dependencies: [],
       completionNotes: '',
     });
     setTaskModalOpen(true);
@@ -715,6 +806,7 @@ export function TeamTasksView() {
     markTaskAlertsRead(t.title);
     const p = t.payload;
     const normalizedDates = getNormalizedTaskDates(t, toIsoToday(0));
+    const explicitDeps = getExplicitTaskDependencies(t);
     const knownMember = teamRoster.some(
       (m) =>
         (p.assignedToUid && m.uid === p.assignedToUid) ||
@@ -735,8 +827,10 @@ export function TeamTasksView() {
     setActualHoursDraft(null);
     setModalSubtaskHoursDrafts({});
     setNewDependencyId('');
+    setNewDependencyEnforce(true);
     setNewComment('');
     setCustomAssigneeMode(Boolean(p.assignedTo) && !knownMember);
+    setDatesManuallyEdited(true);
     setTaskForm({
       ...p,
       projectId: p.projectId || records.projects[0]?.id || 'inhire-uk-launch-2026-2027',
@@ -748,7 +842,8 @@ export function TeamTasksView() {
       checklist: Array.isArray(p.checklist) ? p.checklist.map((c) => ({ ...c })) : [],
       comments: Array.isArray(p.comments) ? p.comments.map((c) => ({ ...c })) : [],
       attachments: Array.isArray(p.attachments) ? p.attachments.map((a) => ({ ...a })) : [],
-      dependsOnTaskIds: getTaskDependencies(t),
+      dependencies: explicitDeps,
+      dependsOnTaskIds: explicitDeps.map((d) => d.predecessorTaskId),
       title: t.title,
       status: getEffectiveStatus(t),
     });
@@ -794,13 +889,31 @@ export function TeamTasksView() {
       setTaskError('Deadline cannot be earlier than start date.');
       return;
     }
+    const { title, status, ...rawPayload } = taskForm;
+    const normalizedDeps = normalizeDependencyLists(
+      rawPayload.dependencies,
+      rawPayload.dependsOnTaskIds,
+      editingTask?.id
+    );
+    const depCheck = validateStatusAgainstDependencies(
+      title.trim(),
+      status,
+      normalizedDeps.dependencies,
+      records.tasks,
+      getEffectiveStatus
+    );
+    if (!depCheck.allowed) {
+      setTaskError(depCheck.reason);
+      return;
+    }
     setSavingTask(true);
     setTaskError(null);
     try {
-      const { title, status, ...rawPayload } = taskForm;
       const sanitizedChecklist = sanitizeChecklistForSave(rawPayload.checklist);
       const cleanPayload: TaskPayload = {
         ...rawPayload,
+        dependencies: normalizedDeps.dependencies,
+        dependsOnTaskIds: normalizedDeps.dependsOnTaskIds,
         estimatedHours: parseHoursInput(rawPayload.estimatedHours),
         actualHours: parseHoursInput(rawPayload.actualHours),
         checklist: sanitizedChecklist,
@@ -842,6 +955,9 @@ export function TeamTasksView() {
             assignee: cleanPayload.assignedTo,
             taskId: editingTask.id,
           });
+          if (status === 'Completed') {
+            await notifyUnblockedDownstreamTasks(editingTask.id, title.trim());
+          }
         }
 
         if (addedChecklist.length > 0) {
@@ -918,12 +1034,52 @@ export function TeamTasksView() {
     }
   };
 
+  const notifyUnblockedDownstreamTasks = async (completedTaskId: string, completedTaskTitle: string) => {
+    const statusLookup = (item: WorkspaceRecord<TaskPayload>) =>
+      item.id === completedTaskId ? 'Completed' : getEffectiveStatus(item);
+
+    const candidates = records.tasks.filter((candidate) => {
+      if (candidate.id === completedTaskId) return false;
+      const st = getEffectiveStatus(candidate);
+      if (st === 'Completed' || st === 'Cancelled') return false;
+      const deps = getExplicitTaskDependencies(candidate);
+      if (!deps.some((d) => d.predecessorTaskId === completedTaskId && d.enforceBlocking !== false)) {
+        return false;
+      }
+      return !isTaskStartBlocked(candidate, records.tasks, statusLookup);
+    });
+
+    for (const downstream of candidates) {
+      const dp = downstream.payload as TaskPayload;
+      await emitTaskNotification({
+        kind: 'status',
+        type: 'Task Status Change',
+        title: `Task Unblocked: ${downstream.title}`,
+        message: `Assigned to ${dp.assignedTo} · Predecessor "${completedTaskTitle}" was completed — this task is now unblocked and ready to start.`,
+        department: dp.department,
+        assignee: dp.assignedTo,
+        taskId: downstream.id,
+      });
+    }
+  };
+
   const handleQuickStatusChange = async (
     task: WorkspaceRecord<TaskPayload>,
     nextStatus: string
   ) => {
     const prevStatus = getEffectiveStatus(task);
     if (prevStatus === nextStatus) return;
+    const depCheck = validateStatusAgainstDependencies(
+      task.title,
+      nextStatus,
+      getExplicitTaskDependencies(task),
+      records.tasks,
+      getEffectiveStatus
+    );
+    if (!depCheck.allowed) {
+      setBoardError(depCheck.reason);
+      return;
+    }
     setBoardError(null);
     setOptimisticStatuses((prev) => ({ ...prev, [task.id]: nextStatus }));
     try {
@@ -939,6 +1095,9 @@ export function TeamTasksView() {
         assignee: p.assignedTo,
         taskId: task.id,
       });
+      if (nextStatus === 'Completed') {
+        await notifyUnblockedDownstreamTasks(task.id, task.title);
+      }
     } catch (err) {
       setBoardError(err instanceof Error ? err.message : 'Unable to move task status.');
     } finally {
@@ -1001,15 +1160,62 @@ export function TeamTasksView() {
     }
   };
 
+  const handleAutoScheduleTasks = async (
+    updates: Array<{
+      task: WorkspaceRecord<TaskPayload>;
+      startDate: string;
+      deadline: string;
+    }>
+  ) => {
+    if (updates.length === 0) return;
+    setBoardError(null);
+    try {
+      await Promise.all(
+        updates.map((u) => {
+          const nextPayload: TaskPayload = {
+            ...(u.task.payload as TaskPayload),
+            startDate: u.startDate,
+            deadline: u.deadline,
+          };
+          return updateRecord('tasks', u.task.id, {
+            payload: nextPayload as unknown as Record<string, unknown>,
+          });
+        })
+      );
+    } catch (err) {
+      setBoardError(
+        err instanceof Error ? err.message : 'Unable to apply suggested task schedule.'
+      );
+      throw err;
+    }
+  };
+
   const handleUpdateTaskDependencies = async (
     task: WorkspaceRecord<TaskPayload>,
     nextDependsOnTaskIds: string[]
   ) => {
     setBoardError(null);
     try {
+      const existingById = new Map(
+        getExplicitTaskDependencies(task).map((dep) => [dep.predecessorTaskId, dep])
+      );
+      const nextDependencies: TaskDependency[] = nextDependsOnTaskIds
+        .filter((id) => Boolean(id) && id !== task.id)
+        .map((predId) => {
+          const existing = existingById.get(predId);
+          return (
+            existing || {
+              predecessorTaskId: predId,
+              type: 'finish_to_start',
+              enforceBlocking: true,
+            }
+          );
+        });
+      const normalized = normalizeDependencyLists(nextDependencies, nextDependsOnTaskIds, task.id);
       const nextPayload: TaskPayload = {
         ...(task.payload as TaskPayload),
-        dependsOnTaskIds: nextDependsOnTaskIds,
+        dependencies: normalized.dependencies,
+        dependsOnTaskIds: normalized.dependsOnTaskIds,
       };
       await updateRecord('tasks', task.id, {
         payload: nextPayload as unknown as Record<string, unknown>,
@@ -1019,50 +1225,208 @@ export function TeamTasksView() {
     }
   };
 
+  const openCreateProjectModal = () => {
+    setEditingProject(null);
+    setProjectForm({
+      title: '',
+      description: '',
+      startDate: toIsoToday(0),
+      endDate: toIsoToday(45),
+      budgetGbp: 5000,
+      status: 'In Progress',
+    });
+    setProjectModalOpen(true);
+  };
+
+  const openEditProjectModal = (proj: WorkspaceRecord<ProjectPayload>) => {
+    const p = proj.payload;
+    setEditingProject(proj);
+    setProjectForm({
+      title: proj.title,
+      description: p.description || '',
+      startDate: p.startDate || toIsoToday(0),
+      endDate: p.endDate || toIsoToday(45),
+      budgetGbp: Number(p.budgetGbp || 0),
+      status: proj.status || 'In Progress',
+    });
+    setProjectModalOpen(true);
+  };
+
   const handleSaveProject = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!projectForm.title.trim()) return;
     setSavingProject(true);
     try {
-      const projPayload: ProjectPayload = {
-        description: projectForm.description.trim() || 'Cross-departmental initiative tracked in INHIRE ERP.',
-        budgetGbp: Number(projectForm.budgetGbp) || 0,
-        startDate: projectForm.startDate,
-        endDate: projectForm.endDate >= projectForm.startDate ? projectForm.endDate : projectForm.startDate,
-        progressPct: 0,
-        assignedMembers: [profile?.department || 'Management'],
-        milestones: [
-          {
-            id: `ms-${Date.now()}`,
-            name: 'Kickoff & Delivery',
-            windowLabel: 'Phase 1',
-            startDate: projectForm.startDate,
-            endDate: projectForm.endDate >= projectForm.startDate ? projectForm.endDate : projectForm.startDate,
-            owner: profile?.fullName || 'Project Lead',
-            progressPct: 0,
-            status: 'Not Started',
-          },
-        ],
-      };
-      await createRecord(
-        'projects',
-        projectForm.title.trim(),
-        'projects',
-        'In Progress',
-        projPayload as unknown as Record<string, unknown>,
-        false
-      );
+      const safeEnd =
+        projectForm.endDate >= projectForm.startDate
+          ? projectForm.endDate
+          : projectForm.startDate;
+
+      if (editingProject) {
+        const existingPayload = editingProject.payload as ProjectPayload;
+        const nextPayload: ProjectPayload = {
+          ...existingPayload,
+          description:
+            projectForm.description.trim() ||
+            existingPayload.description ||
+            'Cross-departmental initiative tracked in INHIRE ERP.',
+          budgetGbp: Number(projectForm.budgetGbp) || 0,
+          startDate: projectForm.startDate,
+          endDate: safeEnd,
+        };
+        await updateRecord('projects', editingProject.id, {
+          title: projectForm.title.trim(),
+          status: projectForm.status,
+          payload: nextPayload as unknown as Record<string, unknown>,
+        });
+      } else {
+        const projPayload: ProjectPayload = {
+          description:
+            projectForm.description.trim() ||
+            'Cross-departmental initiative tracked in INHIRE ERP.',
+          budgetGbp: Number(projectForm.budgetGbp) || 0,
+          startDate: projectForm.startDate,
+          endDate: safeEnd,
+          progressPct: 0,
+          assignedMembers: [profile?.department || 'Management'],
+          milestones: [
+            {
+              id: `ms-${Date.now()}`,
+              name: 'Kickoff & Delivery',
+              windowLabel: 'Phase 1',
+              startDate: projectForm.startDate,
+              endDate: safeEnd,
+              owner: profile?.fullName || 'Project Lead',
+              progressPct: 0,
+              status: 'Not Started',
+            },
+          ],
+        };
+        await createRecord(
+          'projects',
+          projectForm.title.trim(),
+          'projects',
+          projectForm.status || 'In Progress',
+          projPayload as unknown as Record<string, unknown>,
+          false
+        );
+      }
+      setEditingProject(null);
       setProjectForm({
         title: '',
         description: '',
         startDate: toIsoToday(0),
         endDate: toIsoToday(45),
         budgetGbp: 5000,
+        status: 'In Progress',
       });
       setProjectModalOpen(false);
     } finally {
       setSavingProject(false);
     }
+  };
+
+  const openMilestoneModal = (
+    proj: WorkspaceRecord<ProjectPayload>,
+    existing?: ProjectMilestone
+  ) => {
+    setMilestoneProject(proj);
+    if (existing) {
+      setEditingMilestoneId(existing.id);
+      setMilestoneForm({
+        name: existing.name,
+        windowLabel: existing.windowLabel,
+        startDate: existing.startDate,
+        endDate: existing.endDate,
+        owner: existing.owner,
+        progressPct: existing.progressPct,
+        status: existing.status,
+      });
+    } else {
+      setEditingMilestoneId(null);
+      const count = (proj.payload.milestones || []).length + 1;
+      setMilestoneForm({
+        name: '',
+        windowLabel: `Phase ${count}`,
+        startDate: proj.payload.startDate || toIsoToday(0),
+        endDate: proj.payload.endDate || toIsoToday(30),
+        owner: profile?.fullName || teamRoster[0]?.name || 'Business Manager',
+        progressPct: 0,
+        status: 'Not Started',
+      });
+    }
+    setMilestoneModalOpen(true);
+  };
+
+  const handleSaveMilestone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!milestoneProject || !milestoneForm.name.trim()) return;
+    setSavingMilestone(true);
+    try {
+      const existing = Array.isArray(milestoneProject.payload.milestones)
+        ? milestoneProject.payload.milestones
+        : [];
+      const pct = Math.max(0, Math.min(100, Number(milestoneForm.progressPct || 0)));
+      const derivedStatus: ProjectMilestone['status'] =
+        pct >= 100 ? 'Completed' : pct > 0 ? 'In Progress' : 'Not Started';
+      const safeEnd =
+        milestoneForm.endDate >= milestoneForm.startDate
+          ? milestoneForm.endDate
+          : milestoneForm.startDate;
+
+      const updatedMilestone: ProjectMilestone = {
+        id: editingMilestoneId || `ms-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: milestoneForm.name.trim(),
+        windowLabel: milestoneForm.windowLabel.trim() || 'Phase',
+        startDate: milestoneForm.startDate,
+        endDate: safeEnd,
+        owner: milestoneForm.owner.trim() || profile?.fullName || 'Project Lead',
+        progressPct: pct,
+        status: derivedStatus,
+      };
+
+      const nextMilestones = editingMilestoneId
+        ? existing.map((m) => (m.id === editingMilestoneId ? updatedMilestone : m))
+        : [...existing, updatedMilestone];
+      const avgProgress = Math.round(
+        nextMilestones.reduce((s, m) => s + Number(m.progressPct || 0), 0) /
+          Math.max(1, nextMilestones.length)
+      );
+
+      await updateRecord('projects', milestoneProject.id, {
+        status: avgProgress >= 100 ? 'Completed' : milestoneProject.status,
+        payload: {
+          ...milestoneProject.payload,
+          milestones: nextMilestones,
+          progressPct: avgProgress,
+        },
+      });
+      setMilestoneModalOpen(false);
+    } finally {
+      setSavingMilestone(false);
+    }
+  };
+
+  const handleRemoveMilestone = async (
+    proj: WorkspaceRecord<ProjectPayload>,
+    milestoneId: string
+  ) => {
+    const existing = Array.isArray(proj.payload.milestones) ? proj.payload.milestones : [];
+    const nextMilestones = existing.filter((m) => m.id !== milestoneId);
+    const avgProgress =
+      nextMilestones.length > 0
+        ? Math.round(
+            nextMilestones.reduce((s, m) => s + Number(m.progressPct || 0), 0) /
+              nextMilestones.length
+          )
+        : 0;
+    await updateRecord('projects', proj.id, {
+      payload: {
+        ...proj.payload,
+        milestones: nextMilestones,
+        progressPct: avgProgress,
+      },
+    });
   };
 
   const handleAddChecklistItem = () => {
@@ -1227,20 +1591,49 @@ export function TeamTasksView() {
     }
   };
 
-  const handleAddComment = () => {
-    if (!newComment.trim()) return;
+  const handleAddComment = async () => {
+    const text = newComment.trim();
+    if (!text) return;
+    const author = profile?.fullName || profile?.email || 'Team Member';
+    const entry = {
+      author,
+      date: toIsoToday(0),
+      text,
+    };
+    const nextComments = [...(taskForm.comments || []), entry];
     setTaskForm((prev) => ({
       ...prev,
-      comments: [
-        ...(prev.comments || []),
-        {
-          author: profile?.fullName || profile?.email || 'Team Member',
-          date: toIsoToday(0),
-          text: newComment.trim(),
-        },
-      ],
+      comments: nextComments,
     }));
     setNewComment('');
+
+    if (editingTask) {
+      setSavingComment(true);
+      try {
+        const updatedPayload: TaskPayload = {
+          ...(editingTask.payload as TaskPayload),
+          comments: nextComments,
+        };
+        await updateRecord('tasks', editingTask.id, {
+          payload: updatedPayload as unknown as Record<string, unknown>,
+        });
+        setEditingTask((prev) => (prev ? { ...prev, payload: updatedPayload } : prev));
+
+        await emitTaskNotification({
+          kind: 'status',
+          type: 'Task Status Change',
+          title: `Task Update: ${editingTask.title}`,
+          message: `Assigned to ${updatedPayload.assignedTo} · ${author} commented: "${text.slice(0, 110)}${text.length > 110 ? '...' : ''}"`,
+          department: updatedPayload.department,
+          assignee: updatedPayload.assignedTo,
+          taskId: editingTask.id,
+        });
+      } catch (err) {
+        setTaskError(err instanceof Error ? err.message : 'Unable to save comment.');
+      } finally {
+        setSavingComment(false);
+      }
+    }
   };
 
   const persistTaskAttachments = async (nextAttachments: TaskAttachment[]) => {
@@ -1379,7 +1772,7 @@ export function TeamTasksView() {
             fileType: ext,
             fileSizeKb: Math.max(1, Math.ceil(file.size / 1024)),
             linkedEntity: taskForm.title.trim() || 'Team Task',
-            expiryDate: '2027-12-31',
+            expiryDate: toIsoToday(365),
             version: '1.0',
             notes: attachmentNote.trim() || `Attached to ${taskForm.department} task`,
             contentPreview,
@@ -1526,15 +1919,42 @@ export function TeamTasksView() {
     await handleDownloadAttachment(att);
   };
 
+  const openEditEmployeeModal = (empRec: WorkspaceRecord<any>) => {
+    setEditingEmpId(empRec.id);
+    setEmpForm({
+      fullName: empRec.payload?.fullName || empRec.title || '',
+      position: empRec.payload?.position || '',
+      department: (empRec.payload?.department as DepartmentName) || DEPARTMENTS[0],
+      role: empRec.payload?.role || 'Employee',
+      reportingManager: empRec.payload?.reportingManager || 'Business Manager',
+    });
+    setEmpModalOpen(true);
+  };
+
   const handleSaveEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!empForm.fullName.trim()) return;
-    await createRecord('employees', empForm.fullName.trim(), 'employees', 'Active', {
-      ...empForm,
-      joiningDate: toIsoToday(0),
-      assignedProjects: ['INHIRE PRODUCTS – UK E-commerce Launch 2026–2027'],
-      performanceScore: 95,
-    });
+    const defaultProjectTitle = records.projects[0]?.title || 'Operations';
+    if (editingEmpId) {
+      const existing = records.employees.find((emp) => emp.id === editingEmpId);
+      await updateRecord('employees', editingEmpId, {
+        title: empForm.fullName.trim(),
+        payload: {
+          ...(existing?.payload || {}),
+          ...empForm,
+          fullName: empForm.fullName.trim(),
+        },
+      });
+    } else {
+      await createRecord('employees', empForm.fullName.trim(), 'employees', 'Active', {
+        ...empForm,
+        fullName: empForm.fullName.trim(),
+        joiningDate: toIsoToday(0),
+        assignedProjects: [defaultProjectTitle],
+        performanceScore: 95,
+      });
+    }
+    setEditingEmpId(null);
     setEmpForm({
       fullName: '',
       position: '',
@@ -1550,7 +1970,7 @@ export function TeamTasksView() {
     milestoneId: string,
     updates: Partial<ProjectMilestone>
   ) => {
-    const nextMilestones = proj.payload.milestones.map((m) =>
+    const nextMilestones = (proj.payload.milestones || []).map((m) =>
       m.id === milestoneId ? { ...m, ...updates } : m
     );
     const avgProgress = Math.round(
@@ -1558,6 +1978,7 @@ export function TeamTasksView() {
         Math.max(1, nextMilestones.length)
     );
     await updateRecord('projects', proj.id, {
+      status: avgProgress >= 100 ? 'Completed' : proj.status,
       payload: {
         ...proj.payload,
         milestones: nextMilestones,
@@ -1715,7 +2136,17 @@ export function TeamTasksView() {
             {isExecutiveAssigner && (
               <button
                 type="button"
-                onClick={() => setEmpModalOpen(true)}
+                onClick={() => {
+                  setEditingEmpId(null);
+                  setEmpForm({
+                    fullName: '',
+                    position: '',
+                    department: DEPARTMENTS[0],
+                    role: 'Employee',
+                    reportingManager: 'Business Manager',
+                  });
+                  setEmpModalOpen(true);
+                }}
                 className="inline-flex items-center gap-1.5 px-3 py-2 border border-[#E5E8EE] bg-white rounded-md text-xs font-medium text-[#14263D] hover:bg-[#F7F8FA]"
               >
                 <Users className="w-3.5 h-3.5" />
@@ -1864,6 +2295,7 @@ export function TeamTasksView() {
                 ['mine', 'Assigned to Me'],
                 ['created', 'Created by Me'],
                 ['overdue', 'Overdue'],
+                ['blocked', blockedTasksCount > 0 ? `Blocked (${blockedTasksCount})` : 'Blocked'],
               ] as const
             ).map(([k, lbl]) => (
               <button
@@ -1871,7 +2303,11 @@ export function TeamTasksView() {
                 type="button"
                 onClick={() => setFilterScope(k)}
                 className={`px-3 py-1.5 rounded text-xs font-medium whitespace-nowrap ${
-                  filterScope === k ? 'bg-[#176B68] text-white' : 'bg-white border border-[#E5E8EE] text-slate-600'
+                  filterScope === k
+                    ? k === 'blocked'
+                      ? 'bg-amber-700 text-white'
+                      : 'bg-[#176B68] text-white'
+                    : 'bg-white border border-[#E5E8EE] text-slate-600'
                 }`}
               >
                 {lbl}
@@ -1961,6 +2397,11 @@ export function TeamTasksView() {
                 dragOverStatus === colStatus &&
                 Boolean(draggedTask) &&
                 getEffectiveStatus(draggedTask!) !== colStatus;
+              const isDropBlocked =
+                isDropTarget &&
+                Boolean(draggedTask) &&
+                (DEPENDENCY_GUARDED_STATUSES as readonly string[]).includes(colStatus) &&
+                isTaskStartBlocked(draggedTask!, records.tasks, getEffectiveStatus);
 
               return (
                 <div
@@ -1977,9 +2418,11 @@ export function TeamTasksView() {
                   }}
                   onDrop={(e) => void handleDropOnColumn(e, colStatus)}
                   className={`rounded-lg p-3 min-h-[340px] flex flex-col border transition-colors ${
-                    isDropTarget
-                      ? 'bg-[#176B68]/[0.05] border-[#176B68] border-dashed'
-                      : 'bg-[#F7F8FA] border-[#E5E8EE]'
+                    isDropBlocked
+                      ? 'bg-amber-50/70 border-amber-400 border-dashed'
+                      : isDropTarget
+                        ? 'bg-[#176B68]/[0.05] border-[#176B68] border-dashed'
+                        : 'bg-[#F7F8FA] border-[#E5E8EE]'
                   }`}
                 >
                   <div className="flex items-center justify-between mb-3 px-1">
@@ -1988,8 +2431,16 @@ export function TeamTasksView() {
                   </div>
 
                   {isDropTarget && (
-                    <div className="mb-2.5 px-2.5 py-1.5 rounded border border-dashed border-[#176B68]/60 bg-white/90 text-[11px] font-medium text-[#176B68] text-center">
-                      Drop to move to {colStatus}
+                    <div
+                      className={`mb-2.5 px-2.5 py-1.5 rounded border border-dashed text-[11px] font-medium text-center ${
+                        isDropBlocked
+                          ? 'border-amber-400 bg-white text-amber-900'
+                          : 'border-[#176B68]/60 bg-white/90 text-[#176B68]'
+                      }`}
+                    >
+                      {isDropBlocked
+                        ? `Blocked until predecessor(s) finish`
+                        : `Drop to move to ${colStatus}`}
                     </div>
                   )}
 
@@ -2003,6 +2454,16 @@ export function TeamTasksView() {
                         p.createdBy.trim().toLowerCase() === (p.assignedTo || '').trim().toLowerCase();
                       const isDragging = draggedTaskId === t.id;
                       const currentStatus = getEffectiveStatus(t);
+                      const resolvedDeps = resolveTaskDependencies(
+                        getExplicitTaskDependencies(t),
+                        records.tasks,
+                        getEffectiveStatus
+                      );
+                      const activeBlockingDeps =
+                        currentStatus !== 'Completed' && currentStatus !== 'Cancelled'
+                          ? resolvedDeps.filter((d) => d.isBlocking)
+                          : [];
+                      const isCardBlocked = activeBlockingDeps.length > 0;
 
                       return (
                         <div
@@ -2018,10 +2479,12 @@ export function TeamTasksView() {
                             setDragOverStatus(null);
                           }}
                           onClick={() => openEditTask(t)}
-                          className={`bg-white border rounded-md p-3 cursor-grab active:cursor-grabbing transition-all ${
+                          className={`border rounded-md p-3 cursor-grab active:cursor-grabbing transition-all ${
                             isDragging
-                              ? 'opacity-45 border-[#176B68]'
-                              : 'border-[#E5E8EE] hover:border-[#C6A66B]'
+                              ? 'opacity-45 border-[#176B68] bg-white'
+                              : isCardBlocked
+                                ? 'bg-amber-50/40 border-amber-300 hover:border-amber-500'
+                                : 'bg-white border-[#E5E8EE] hover:border-[#C6A66B]'
                           }`}
                         >
                           <div className="flex items-start justify-between gap-2">
@@ -2050,20 +2513,36 @@ export function TeamTasksView() {
                                   <span>{getUnreadAlertsForTask(t.title).length}</span>
                                 </button>
                               )}
-                              {currentStatus !== 'Completed' && (
-                                <button
-                                  type="button"
-                                  title="Mark Completed"
-                                  aria-label={`Complete ${t.title}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleQuickStatusChange(t, 'Completed');
-                                  }}
-                                  className="w-4 h-4 rounded-full border border-slate-300 hover:border-[#176B68] hover:text-[#176B68] text-transparent flex items-center justify-center"
-                                >
-                                  <Check className="w-2.5 h-2.5" />
-                                </button>
-                              )}
+                              {currentStatus !== 'Completed' &&
+                                (isCardBlocked ? (
+                                  <button
+                                    type="button"
+                                    title={`Blocked until ${activeBlockingDeps
+                                      .map((d) => d.predecessor?.title || d.dependency.predecessorTaskId)
+                                      .join(', ')} is Completed`}
+                                    aria-label={`${t.title} is blocked by incomplete dependencies`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleQuickStatusChange(t, 'Completed');
+                                    }}
+                                    className="w-4 h-4 rounded border border-amber-300 bg-amber-100/80 text-amber-800 flex items-center justify-center"
+                                  >
+                                    <Lock className="w-2.5 h-2.5" />
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    title="Mark Completed"
+                                    aria-label={`Complete ${t.title}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleQuickStatusChange(t, 'Completed');
+                                    }}
+                                    className="w-4 h-4 rounded-full border border-slate-300 hover:border-[#176B68] hover:text-[#176B68] text-transparent flex items-center justify-center"
+                                  >
+                                    <Check className="w-2.5 h-2.5" />
+                                  </button>
+                                ))}
                             </div>
                           </div>
                           <div className="text-[11px] text-slate-500 mt-1 pl-5">
@@ -2072,6 +2551,102 @@ export function TeamTasksView() {
                           <div className="text-[10px] text-slate-400 mt-0.5 pl-5">
                             {isSelfAdded ? 'Self-created task' : `Assigned by ${p.createdBy || 'Manager'}`}
                           </div>
+
+                          {resolvedDeps.length > 0 && currentStatus !== 'Completed' && currentStatus !== 'Cancelled' && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className={`mt-2 px-2 py-1.5 rounded border text-[11px] ${
+                                isCardBlocked
+                                  ? 'bg-amber-50/90 border-amber-200 text-amber-950'
+                                  : 'bg-[#176B68]/[0.06] border-[#176B68]/25 text-[#14263D]'
+                              }`}
+                            >
+                              {isCardBlocked ? (
+                                <div className="space-y-0.5">
+                                  <div className="flex items-center gap-1 font-semibold text-amber-900">
+                                    <Lock className="w-3 h-3 text-amber-700 shrink-0" />
+                                    <span>
+                                      Blocked · Complete first ({activeBlockingDeps.length})
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] text-amber-900/90 leading-snug pl-4 space-y-0.5">
+                                    {activeBlockingDeps.slice(0, 2).map((dep) => (
+                                      <div key={dep.dependency.predecessorTaskId} className="truncate">
+                                        {dep.predecessor ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => openEditTask(dep.predecessor!)}
+                                            className="font-medium underline decoration-amber-400 hover:text-[#14263D] truncate max-w-full text-left"
+                                          >
+                                            {dep.predecessor.title}
+                                          </button>
+                                        ) : (
+                                          <span>{dep.dependency.predecessorTaskId}</span>
+                                        )}{' '}
+                                        <span className="font-mono text-[10px] text-amber-800/80">
+                                          ({dep.predecessorStatus})
+                                        </span>
+                                      </div>
+                                    ))}
+                                    {activeBlockingDeps.length > 2 && (
+                                      <div className="text-[10px] font-mono text-amber-800">
+                                        +{activeBlockingDeps.length - 2} more blocking
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="flex items-center gap-1 text-[11px] text-[#176B68] font-medium">
+                                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                  <span>
+                                    Ready · {resolvedDeps.length} predecessor
+                                    {resolvedDeps.length > 1 ? 's' : ''} done
+                                  </span>
+                                </div>
+                              )}
+                              {(() => {
+                                const todayIsoVal = toIsoToday(0);
+                                const hasConflict = resolvedDeps.some(
+                                  (dep) =>
+                                    dep.predecessor &&
+                                    !dep.isCompleted &&
+                                    hasFinishToStartConflict(dep.predecessor, t, todayIsoVal)
+                                );
+                                if (!hasConflict) return null;
+                                const cardSuggestion = suggestOptimalTaskSchedule({
+                                  taskId: t.id,
+                                  status: currentStatus,
+                                  startDate: p.startDate,
+                                  deadline: p.deadline,
+                                  estimatedHours: p.estimatedHours,
+                                  dependencies: getExplicitTaskDependencies(t),
+                                  allTasks: records.tasks,
+                                  todayIso: todayIsoVal,
+                                  getEffectiveStatus,
+                                });
+                                return (
+                                  <div className="mt-1.5 pt-1 border-t border-amber-200/70 flex items-center justify-between gap-2 text-[10px] text-rose-800">
+                                    <span className="font-mono tabular-nums truncate">
+                                      Suggested start: {formatUKDate(cardSuggestion.suggestedStartDate)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleUpdateTaskDates(
+                                          t,
+                                          cardSuggestion.suggestedStartDate,
+                                          cardSuggestion.suggestedDeadline
+                                        )
+                                      }
+                                      className="font-semibold text-[#14263D] underline decoration-[#C6A66B] hover:text-[#176B68] shrink-0"
+                                    >
+                                      Apply
+                                    </button>
+                                  </div>
+                                );
+                              })()}
+                            </div>
+                          )}
 
                           {checklist.length > 0 && (
                             <div className="mt-2 h-1 w-full bg-[#E5E8EE] rounded-full overflow-hidden">
@@ -2144,13 +2719,23 @@ export function TeamTasksView() {
                                     : '+ File'}
                                 </span>
                               </button>
-                              {getTaskDependencies(t).length > 0 && (
+                              {resolvedDeps.length > 0 && (
                                 <span
-                                  className="inline-flex items-center gap-1 font-mono text-slate-500 tabular-nums"
-                                  title={`Blocked by ${getTaskDependencies(t).length} task(s)`}
+                                  className={`inline-flex items-center gap-1 font-mono tabular-nums ${
+                                    isCardBlocked ? 'text-amber-800 font-semibold' : 'text-slate-500'
+                                  }`}
+                                  title={
+                                    isCardBlocked
+                                      ? `Blocked by ${activeBlockingDeps.length} incomplete predecessor(s)`
+                                      : `Depends on ${resolvedDeps.length} task(s)`
+                                  }
                                 >
-                                  <GitBranch className="w-3 h-3 text-[#176B68]" />
-                                  {getTaskDependencies(t).length}
+                                  {isCardBlocked ? (
+                                    <Lock className="w-3 h-3 text-amber-700" />
+                                  ) : (
+                                    <GitBranch className="w-3 h-3 text-[#176B68]" />
+                                  )}
+                                  {resolvedDeps.length}
                                 </span>
                               )}
                               {(() => {
@@ -2479,11 +3064,36 @@ export function TeamTasksView() {
                     const subtaskCount = checklist.length;
                     const doneCheck = checklist.filter((c) => c.done).length;
                     const isSubExpanded = Boolean(expandedSubtasks[t.id]);
+                    const currentStatus = getEffectiveStatus(t);
+                    const resolvedDeps = resolveTaskDependencies(
+                      getExplicitTaskDependencies(t),
+                      records.tasks,
+                      getEffectiveStatus
+                    );
+                    const activeBlockingDeps =
+                      currentStatus !== 'Completed' && currentStatus !== 'Cancelled'
+                        ? resolvedDeps.filter((d) => d.isBlocking)
+                        : [];
+                    const isRowBlocked = activeBlockingDeps.length > 0;
+
                     return (
                       <React.Fragment key={t.id}>
-                        <tr onClick={() => openEditTask(t)} className="hover:bg-[#F5F1E8]/40 cursor-pointer">
+                        <tr
+                          onClick={() => openEditTask(t)}
+                          className={`cursor-pointer transition-colors ${
+                            isRowBlocked
+                              ? 'bg-amber-50/45 hover:bg-amber-50/80'
+                              : 'hover:bg-[#F5F1E8]/40'
+                          }`}
+                        >
                           <td className="px-4 py-3">
                             <div className="flex items-center gap-2">
+                              {isRowBlocked && (
+                                <Lock
+                                  className="w-3.5 h-3.5 text-amber-700 shrink-0"
+                                  aria-label="Blocked by predecessor"
+                                />
+                              )}
                               <span className="font-medium text-[#14263D]">{t.title}</span>
                               {getUnreadAlertsForTask(t.title).length > 0 && (
                                 <button
@@ -2499,6 +3109,38 @@ export function TeamTasksView() {
                                 </button>
                               )}
                             </div>
+                            {isRowBlocked && (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-amber-900"
+                              >
+                                <span className="font-semibold">Blocked until completed:</span>
+                                {activeBlockingDeps.slice(0, 2).map((dep, idx) => (
+                                  <React.Fragment key={dep.dependency.predecessorTaskId}>
+                                    {idx > 0 && <span className="text-amber-700">·</span>}
+                                    {dep.predecessor ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditTask(dep.predecessor!)}
+                                        className="underline decoration-amber-400 hover:text-[#14263D] font-medium"
+                                      >
+                                        {dep.predecessor.title}
+                                      </button>
+                                    ) : (
+                                      <span>{dep.dependency.predecessorTaskId}</span>
+                                    )}
+                                    <span className="font-mono text-[10px] text-amber-800/80">
+                                      ({dep.predecessorStatus})
+                                    </span>
+                                  </React.Fragment>
+                                ))}
+                                {activeBlockingDeps.length > 2 && (
+                                  <span className="font-mono text-[10px] text-amber-800">
+                                    +{activeBlockingDeps.length - 2} more
+                                  </span>
+                                )}
+                              </div>
+                            )}
                             <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-400 mt-0.5 tabular-nums">
                               <button
                                 type="button"
@@ -2536,13 +3178,24 @@ export function TeamTasksView() {
                                     : 'Attach file'}
                                 </span>
                               </button>
-                              {getTaskDependencies(t).length > 0 && (
+                              {resolvedDeps.length > 0 && (
                                 <>
                                   <span aria-hidden="true">·</span>
-                                  <span className="inline-flex items-center gap-1 text-[#14263D]">
-                                    <GitBranch className="w-3 h-3 text-[#176B68]" />
-                                    {getTaskDependencies(t).length}{' '}
-                                    {getTaskDependencies(t).length === 1 ? 'dependency' : 'dependencies'}
+                                  <span
+                                    className={`inline-flex items-center gap-1 ${
+                                      isRowBlocked ? 'text-amber-800 font-semibold' : 'text-[#176B68]'
+                                    }`}
+                                  >
+                                    {isRowBlocked ? (
+                                      <Lock className="w-3 h-3 text-amber-700" />
+                                    ) : (
+                                      <CheckCircle2 className="w-3 h-3 text-[#176B68]" />
+                                    )}
+                                    {isRowBlocked
+                                      ? `${activeBlockingDeps.length} blocking`
+                                      : `${resolvedDeps.length} ${
+                                          resolvedDeps.length === 1 ? 'dependency' : 'dependencies'
+                                        } ready`}
                                   </span>
                                 </>
                               )}
@@ -2584,15 +3237,30 @@ export function TeamTasksView() {
                           <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                             <select
                               aria-label={`Status for ${t.title}`}
-                              value={getEffectiveStatus(t)}
+                              value={currentStatus}
                               onChange={(e) => void handleQuickStatusChange(t, e.target.value)}
-                              className="text-xs border border-[#E5E8EE] rounded px-2 py-1 bg-[#F7F8FA] text-[#14263D]"
+                              title={
+                                isRowBlocked
+                                  ? 'Some statuses are blocked until predecessor tasks are Completed'
+                                  : undefined
+                              }
+                              className={`text-xs border rounded px-2 py-1 ${
+                                isRowBlocked
+                                  ? 'border-amber-300 bg-amber-50 text-amber-950'
+                                  : 'border-[#E5E8EE] bg-[#F7F8FA] text-[#14263D]'
+                              }`}
                             >
-                              {TASK_STATUSES.map((s) => (
-                                <option key={s} value={s}>
-                                  {s}
-                                </option>
-                              ))}
+                              {TASK_STATUSES.map((s) => {
+                                const isBlockedOption =
+                                  isRowBlocked &&
+                                  (DEPENDENCY_GUARDED_STATUSES as readonly string[]).includes(s) &&
+                                  currentStatus !== s;
+                                return (
+                                  <option key={s} value={s} disabled={isBlockedOption}>
+                                    {isBlockedOption ? `${s} (Blocked)` : s}
+                                  </option>
+                                );
+                              })}
                             </select>
                           </td>
                           <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
@@ -2926,6 +3594,7 @@ export function TeamTasksView() {
           onSelectTask={openEditTask}
           onUpdateTaskDates={handleUpdateTaskDates}
           onUpdateTaskDependencies={handleUpdateTaskDependencies}
+          onAutoScheduleTasks={handleAutoScheduleTasks}
           onCreateTaskForProject={(projId) => openNewTaskModal('To Do', undefined, projId)}
         />
       )}
@@ -2934,7 +3603,7 @@ export function TeamTasksView() {
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-[#E5E8EE] rounded-lg px-4 py-3">
             <div className="text-xs text-slate-600">
-              Manage multi-phase UK launch programmes and track how tasks align across projects.
+              Manage multi-phase UK launch programmes, milestones, budgets, and live task completion across projects.
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -2947,7 +3616,7 @@ export function TeamTasksView() {
               </button>
               <button
                 type="button"
-                onClick={() => setProjectModalOpen(true)}
+                onClick={openCreateProjectModal}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#14263D] text-white rounded-md text-xs font-medium hover:bg-[#1e3757]"
               >
                 <Plus className="w-3.5 h-3.5 text-[#C6A66B]" />
@@ -2956,74 +3625,183 @@ export function TeamTasksView() {
             </div>
           </div>
 
-          {records.projects.map((proj) => {
-            const p = proj.payload as ProjectPayload;
-            return (
-              <div key={proj.id} className="bg-white border border-[#E5E8EE] rounded-lg p-6">
-                <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-[#E5E8EE]">
-                  <div>
-                    <h2 className="text-lg font-semibold text-[#14263D]">{proj.title}</h2>
-                    <p className="text-xs text-slate-600 mt-1 max-w-3xl">{p.description}</p>
-                    <div className="text-xs text-slate-500 mt-2 font-mono tabular-nums">
-                      Budget: {formatGBP(p.budgetGbp)} · Window: {formatUKDate(p.startDate)} – {formatUKDate(p.endDate)}
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <div className="text-2xl font-mono font-semibold text-[#176B68] tabular-nums">{p.progressPct}%</div>
-                    <div className="text-xs text-slate-500">Overall Launch Progress</div>
-                  </div>
-                </div>
+          {records.projects.length === 0 ? (
+            <div className="bg-white border border-[#E5E8EE] rounded-lg p-8 text-center space-y-3">
+              <p className="text-sm text-slate-500">No launch or operational projects created yet.</p>
+              <button
+                type="button"
+                onClick={openCreateProjectModal}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#14263D] text-white rounded-md text-xs font-medium"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#C6A66B]" />
+                <span>Create First Project</span>
+              </button>
+            </div>
+          ) : (
+            records.projects.map((proj) => {
+              const p = proj.payload as ProjectPayload;
+              const projTasks = records.tasks.filter(
+                (t) => (t.payload as TaskPayload).projectId === proj.id
+              );
+              const doneProjTasks = projTasks.filter((t) => getEffectiveStatus(t) === 'Completed').length;
+              const projHoursLogged = Math.round(
+                projTasks.reduce(
+                  (s, t) => s + parseHoursInput((t.payload as TaskPayload).actualHours),
+                  0
+                ) * 100
+              ) / 100;
+              const canManageProject =
+                isExecutiveAssigner || (Boolean(firebaseUser?.uid) && proj.ownerId === firebaseUser?.uid);
 
-                <div className="mt-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {(p.milestones || []).map((m) => (
-                    <div key={m.id} className="border border-[#E5E8EE] rounded-md p-4 bg-[#F7F8FA]/60">
-                      <div className="flex items-center justify-between text-xs text-[#176B68] font-medium">
-                        <span>{m.windowLabel}</span>
-                        <span className="font-mono tabular-nums">{m.progressPct}%</span>
+              return (
+                <div key={proj.id} className="bg-white border border-[#E5E8EE] rounded-lg p-6">
+                  <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-[#E5E8EE]">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-lg font-semibold text-[#14263D]">{proj.title}</h2>
+                        <span className="text-xs font-medium text-[#176B68]">· {proj.status}</span>
                       </div>
-                      <h3 className="text-sm font-semibold text-[#14263D] mt-1">{m.name}</h3>
-                      <div className="text-xs text-slate-500 mt-1">Owner: {m.owner}</div>
-                      <div className="mt-3 space-y-2">
-                        <input
-                          type="range"
-                          min={0}
-                          max={100}
-                          step={5}
-                          value={m.progressPct}
-                          onChange={(e) =>
-                            void updateMilestone(proj, m.id, {
-                              progressPct: Number(e.target.value),
-                              status:
-                                Number(e.target.value) === 100
-                                  ? 'Completed'
-                                  : Number(e.target.value) > 0
-                                    ? 'In Progress'
-                                    : 'Not Started',
-                            })
-                          }
-                          className="w-full accent-[#14263D]"
-                        />
-                        <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                          <input
-                            type="date"
-                            value={m.startDate}
-                            onChange={(e) => void updateMilestone(proj, m.id, { startDate: e.target.value })}
-                            className="border border-[#E5E8EE] rounded px-1.5 py-0.5 bg-white"
-                          />
-                          <input
-                            type="date"
-                            value={m.endDate}
-                            onChange={(e) => void updateMilestone(proj, m.id, { endDate: e.target.value })}
-                            className="border border-[#E5E8EE] rounded px-1.5 py-0.5 bg-white"
-                          />
-                        </div>
+                      <p className="text-xs text-slate-600 mt-1 max-w-3xl">{p.description}</p>
+                      <div className="text-xs text-slate-500 mt-2 font-mono tabular-nums flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span>Budget: {formatGBP(p.budgetGbp)}</span>
+                        <span>Window: {formatUKDate(p.startDate)} – {formatUKDate(p.endDate)}</span>
+                        <span>
+                          Tasks: {doneProjTasks}/{projTasks.length} completed
+                        </span>
+                        <span>Time Logged: {formatHoursSpent(projHoursLogged)}</span>
                       </div>
                     </div>
-                  ))}
+
+                    <div className="flex flex-col items-end gap-2 shrink-0">
+                      <div className="text-right">
+                        <div className="text-2xl font-mono font-semibold text-[#176B68] tabular-nums">
+                          {p.progressPct}%
+                        </div>
+                        <div className="text-xs text-slate-500">Overall Launch Progress</div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openNewTaskModal('To Do', undefined, proj.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#E5E8EE] bg-[#F7F8FA] rounded text-[11px] font-medium text-[#14263D] hover:bg-[#F5F1E8]"
+                        >
+                          <Plus className="w-3 h-3 text-[#176B68]" />
+                          <span>Add Task</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openMilestoneModal(proj)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 border border-[#E5E8EE] bg-[#F7F8FA] rounded text-[11px] font-medium text-[#14263D] hover:bg-[#F5F1E8]"
+                        >
+                          <Plus className="w-3 h-3 text-[#C6A66B]" />
+                          <span>Add Milestone</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEditProjectModal(proj)}
+                          aria-label={`Edit project ${proj.title}`}
+                          className="p-1.5 border border-[#E5E8EE] rounded text-slate-500 hover:text-[#14263D] hover:bg-[#F7F8FA]"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        {canManageProject && records.projects.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => void deleteRecord('projects', proj.id)}
+                            aria-label={`Delete project ${proj.title}`}
+                            className="p-1.5 border border-[#E5E8EE] rounded text-slate-400 hover:text-rose-700 hover:bg-rose-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {(p.milestones || []).length === 0 ? (
+                    <div className="mt-5 p-4 border border-dashed border-[#E5E8EE] rounded-md text-center text-xs text-slate-500">
+                      No milestones defined yet.{' '}
+                      <button
+                        type="button"
+                        onClick={() => openMilestoneModal(proj)}
+                        className="text-[#176B68] font-medium hover:underline"
+                      >
+                        Add the first milestone
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="mt-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {(p.milestones || []).map((m) => (
+                        <div key={m.id} className="border border-[#E5E8EE] rounded-md p-4 bg-[#F7F8FA]/60">
+                          <div className="flex items-center justify-between gap-2 text-xs text-[#176B68] font-medium">
+                            <span className="truncate">{m.windowLabel}</span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="font-mono tabular-nums">{m.progressPct}%</span>
+                              <button
+                                type="button"
+                                onClick={() => openMilestoneModal(proj, m)}
+                                aria-label={`Edit milestone ${m.name}`}
+                                className="p-0.5 text-slate-400 hover:text-[#14263D]"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveMilestone(proj, m.id)}
+                                aria-label={`Remove milestone ${m.name}`}
+                                className="p-0.5 text-slate-400 hover:text-rose-700"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                          <h3 className="text-sm font-semibold text-[#14263D] mt-1">{m.name}</h3>
+                          <div className="text-xs text-slate-500 mt-1">
+                            Owner: {m.owner} · {m.status}
+                          </div>
+                          <div className="mt-3 space-y-2">
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              step={5}
+                              value={m.progressPct}
+                              onChange={(e) =>
+                                void updateMilestone(proj, m.id, {
+                                  progressPct: Number(e.target.value),
+                                  status:
+                                    Number(e.target.value) === 100
+                                      ? 'Completed'
+                                      : Number(e.target.value) > 0
+                                        ? 'In Progress'
+                                        : 'Not Started',
+                                })
+                              }
+                              className="w-full accent-[#14263D]"
+                            />
+                            <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                              <input
+                                type="date"
+                                value={m.startDate}
+                                onChange={(e) => void updateMilestone(proj, m.id, { startDate: e.target.value })}
+                                className="border border-[#E5E8EE] rounded px-1.5 py-0.5 bg-white"
+                              />
+                              <input
+                                type="date"
+                                value={m.endDate}
+                                onChange={(e) => void updateMilestone(proj, m.id, { endDate: e.target.value })}
+                                className="border border-[#E5E8EE] rounded px-1.5 py-0.5 bg-white"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              </div>
-            );
-          })}
+              );
+            })
+          )}
         </div>
       )}
 
@@ -3032,14 +3810,28 @@ export function TeamTasksView() {
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
             {DEPARTMENTS.map((dept) => {
               const deptCount = teamRoster.filter((m) => m.department === dept).length;
-              const deptTasks = records.tasks.filter((t) => t.payload.department === dept && t.status !== 'Completed').length;
+              const deptTasks = records.tasks.filter(
+                (t) =>
+                  t.payload.department === dept &&
+                  t.status !== 'Completed' &&
+                  t.status !== 'Cancelled'
+              ).length;
               return (
-                <div key={dept} className="bg-white border border-[#E5E8EE] rounded-lg p-4">
+                <button
+                  key={dept}
+                  type="button"
+                  onClick={() => {
+                    setDeptFilter(dept);
+                    setMemberFilter('All');
+                    setViewMode('kanban');
+                  }}
+                  className="bg-white border border-[#E5E8EE] rounded-lg p-4 text-left hover:border-[#176B68]/60 hover:bg-[#F5F1E8]/30 transition-colors"
+                >
                   <div className="text-xs font-semibold text-[#14263D]">{dept}</div>
                   <div className="text-xs text-slate-500 mt-1 tabular-nums">
                     {deptCount} staff · {deptTasks} open tasks
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -3051,12 +3843,13 @@ export function TeamTasksView() {
                   <th className="px-4 py-3">Team Member</th>
                   <th className="px-4 py-3">Department</th>
                   <th className="px-4 py-3">Role</th>
-                  <th className="px-4 py-3">Open Tasks</th>
+                  <th className="px-4 py-3">Open / Done</th>
+                  <th className="px-4 py-3">Hours Logged</th>
                   <th className="px-4 py-3 text-right">Quick Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E5E8EE] text-sm">
-                {memberWorkload.map(({ member, openCount }) => (
+                {memberWorkload.map(({ member, openCount, doneCount, hoursLogged, employeeRecord }) => (
                   <tr key={member.uid || member.name} className="hover:bg-[#F7F8FA]">
                     <td className="px-4 py-3">
                       <div className="font-medium text-[#14263D]">
@@ -3067,16 +3860,43 @@ export function TeamTasksView() {
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-600">{member.department}</td>
                     <td className="px-4 py-3 text-xs text-[#176B68] font-medium">{member.role}</td>
-                    <td className="px-4 py-3 text-xs font-mono tabular-nums">{openCount}</td>
+                    <td className="px-4 py-3 text-xs font-mono tabular-nums">
+                      {openCount} open · {doneCount} done
+                    </td>
+                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600">
+                      {formatHoursSpent(hoursLogged)}
+                    </td>
                     <td className="px-4 py-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => openNewTaskModal('To Do', member.name)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#14263D] border border-[#E5E8EE] rounded bg-[#F7F8FA] hover:bg-[#F5F1E8]"
-                      >
-                        <Plus className="w-3 h-3 text-[#176B68]" />
-                        <span>Assign Task</span>
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openNewTaskModal('To Do', member.name)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#14263D] border border-[#E5E8EE] rounded bg-[#F7F8FA] hover:bg-[#F5F1E8]"
+                        >
+                          <Plus className="w-3 h-3 text-[#176B68]" />
+                          <span>Assign Task</span>
+                        </button>
+                        {isExecutiveAssigner && employeeRecord && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEditEmployeeModal(employeeRecord)}
+                              aria-label={`Edit roster member ${member.name}`}
+                              className="p-1.5 text-slate-400 hover:text-[#14263D]"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void deleteRecord('employees', employeeRecord.id)}
+                              aria-label={`Remove roster member ${member.name}`}
+                              className="p-1.5 text-slate-400 hover:text-rose-700"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -3186,18 +4006,52 @@ export function TeamTasksView() {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
-              <select
-                value={taskForm.status}
-                onChange={(e) => setTaskForm({ ...taskForm, status: e.target.value })}
-                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
-              >
-                {TASK_STATUSES.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
+              {(() => {
+                const modalNormalizedDeps = normalizeDependencyLists(
+                  taskForm.dependencies,
+                  taskForm.dependsOnTaskIds,
+                  editingTask?.id
+                );
+                const modalBlockingCount = resolveTaskDependencies(
+                  modalNormalizedDeps.dependencies,
+                  records.tasks,
+                  getEffectiveStatus
+                ).filter((r) => r.isBlocking).length;
+                return (
+                  <>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs font-medium text-slate-700">Status</label>
+                      {modalBlockingCount > 0 && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800">
+                          <Lock className="w-3 h-3" />
+                          <span>Blocked ({modalBlockingCount})</span>
+                        </span>
+                      )}
+                    </div>
+                    <select
+                      value={taskForm.status}
+                      onChange={(e) => setTaskForm({ ...taskForm, status: e.target.value })}
+                      className={`w-full px-3 py-2 text-sm border rounded-md ${
+                        modalBlockingCount > 0
+                          ? 'border-amber-300 bg-amber-50/40 text-[#14263D]'
+                          : 'border-[#E5E8EE]'
+                      }`}
+                    >
+                      {TASK_STATUSES.map((s) => {
+                        const isGuarded =
+                          modalBlockingCount > 0 &&
+                          (DEPENDENCY_GUARDED_STATUSES as readonly string[]).includes(s) &&
+                          taskForm.status !== s;
+                        return (
+                          <option key={s} value={s} disabled={isGuarded}>
+                            {isGuarded ? `${s} (Blocked)` : s}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </>
+                );
+              })()}
             </div>
 
             <div>
@@ -3249,7 +4103,18 @@ export function TeamTasksView() {
                 onChange={(e) => {
                   const val = e.target.value;
                   setEstimatedHoursDraft(val);
-                  setTaskForm({ ...taskForm, estimatedHours: parseHoursInput(val) });
+                  const nextHours = parseHoursInput(val);
+                  setTaskForm((prev) => {
+                    if (!editingTask && !datesManuallyEdited && prev.startDate) {
+                      const nextDays = estimateDurationDaysFromHours(nextHours);
+                      return {
+                        ...prev,
+                        estimatedHours: nextHours,
+                        deadline: addDaysIso(prev.startDate, Math.max(0, nextDays - 1)),
+                      };
+                    }
+                    return { ...prev, estimatedHours: nextHours };
+                  });
                 }}
                 onBlur={() => setEstimatedHoursDraft(null)}
                 className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono tabular-nums"
@@ -3286,7 +4151,10 @@ export function TeamTasksView() {
               <input
                 type="date"
                 value={taskForm.startDate}
-                onChange={(e) => setTaskForm({ ...taskForm, startDate: e.target.value })}
+                onChange={(e) => {
+                  setDatesManuallyEdited(true);
+                  setTaskForm({ ...taskForm, startDate: e.target.value });
+                }}
                 className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono"
               />
             </div>
@@ -3296,9 +4164,70 @@ export function TeamTasksView() {
               <input
                 type="date"
                 value={taskForm.deadline}
-                onChange={(e) => setTaskForm({ ...taskForm, deadline: e.target.value })}
+                onChange={(e) => {
+                  setDatesManuallyEdited(true);
+                  setTaskForm({ ...taskForm, deadline: e.target.value });
+                }}
                 className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono"
               />
+            </div>
+
+            {/* Scheduling Heuristic Suggestion Strip */}
+            <div
+              className={`md:col-span-2 px-3 py-2 rounded-md border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                modalScheduleSuggestion.hasConflictWithCurrent
+                  ? 'bg-rose-50 border-rose-200 text-rose-900'
+                  : modalScheduleSuggestion.differsFromCurrent
+                    ? 'bg-[#F5F1E8]/80 border-[#C6A66B]/60 text-[#14263D]'
+                    : 'bg-[#176B68]/[0.05] border-[#176B68]/25 text-[#14263D]'
+              }`}
+            >
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                {modalScheduleSuggestion.hasConflictWithCurrent ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                ) : (
+                  <Calendar className="w-3.5 h-3.5 text-[#176B68] shrink-0 mt-0.5" />
+                )}
+                <div className="min-w-0">
+                  <div className="font-medium flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span>
+                      Suggested optimal window:{' '}
+                      <span className="font-mono tabular-nums font-semibold">
+                        {formatUKDate(modalScheduleSuggestion.suggestedStartDate)} →{' '}
+                        {formatUKDate(modalScheduleSuggestion.suggestedDeadline)}
+                      </span>
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+                      ({modalScheduleSuggestion.durationDays}d duration)
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-600 truncate">
+                    {modalScheduleSuggestion.reason}
+                  </div>
+                </div>
+              </div>
+
+              {modalScheduleSuggestion.differsFromCurrent ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDatesManuallyEdited(true);
+                    setTaskForm((prev) => ({
+                      ...prev,
+                      startDate: modalScheduleSuggestion.suggestedStartDate,
+                      deadline: modalScheduleSuggestion.suggestedDeadline,
+                    }));
+                  }}
+                  className="px-2.5 py-1 bg-[#14263D] text-white rounded text-[11px] font-medium hover:bg-[#1e3757] shrink-0"
+                >
+                  Apply Optimal Dates
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#176B68] shrink-0">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Optimal
+                </span>
+              )}
             </div>
           </div>
 
@@ -3314,12 +4243,24 @@ export function TeamTasksView() {
           </div>
 
           {/* Task Dependencies (Blocked By) */}
-          <div className="pt-3 border-t border-[#E5E8EE] space-y-2">
+          <div className="pt-3 border-t border-[#E5E8EE] space-y-2.5">
             {(() => {
-              const selectedDeps = taskForm.dependsOnTaskIds || [];
+              const normalizedDeps = normalizeDependencyLists(
+                taskForm.dependencies,
+                taskForm.dependsOnTaskIds,
+                editingTask?.id
+              );
+              const explicitDeps = normalizedDeps.dependencies;
+              const selectedIds = normalizedDeps.dependsOnTaskIds;
+              const resolvedDeps = resolveTaskDependencies(
+                explicitDeps,
+                records.tasks,
+                getEffectiveStatus
+              );
+              const blockingCount = resolvedDeps.filter((r) => r.isBlocking).length;
               const candidateTasks = records.tasks.filter((cand) => {
                 if (editingTask && cand.id === editingTask.id) return false;
-                if (selectedDeps.includes(cand.id)) return false;
+                if (selectedIds.includes(cand.id)) return false;
                 if (
                   editingTask &&
                   wouldCreateDependencyCycle(editingTask.id, cand.id, records.tasks)
@@ -3329,108 +4270,230 @@ export function TeamTasksView() {
                 return true;
               });
 
+              const updateFormDeps = (nextDeps: TaskDependency[]) => {
+                const synced = normalizeDependencyLists(nextDeps, undefined, editingTask?.id);
+                setTaskForm((prev) => {
+                  const nextBase = {
+                    ...prev,
+                    dependencies: synced.dependencies,
+                    dependsOnTaskIds: synced.dependsOnTaskIds,
+                  };
+                  if (!editingTask && !datesManuallyEdited) {
+                    const nextSuggestion = suggestOptimalTaskSchedule({
+                      taskId: undefined,
+                      status: nextBase.status,
+                      startDate: nextBase.startDate,
+                      deadline: nextBase.deadline,
+                      estimatedHours: nextBase.estimatedHours,
+                      dependencies: synced.dependencies,
+                      allTasks: records.tasks,
+                      todayIso: toIsoToday(0),
+                      getEffectiveStatus,
+                    });
+                    return {
+                      ...nextBase,
+                      startDate: nextSuggestion.suggestedStartDate,
+                      deadline: nextSuggestion.suggestedDeadline,
+                    };
+                  }
+                  return nextBase;
+                });
+              };
+
               return (
                 <>
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-[#14263D]">
                       <GitBranch className="w-3.5 h-3.5 text-[#176B68]" />
-                      <span>Dependencies (Blocked By)</span>
-                      {selectedDeps.length > 0 && (
+                      <span>Dependencies (Finish-to-Start Predecessors)</span>
+                      {explicitDeps.length > 0 && (
                         <span className="font-mono text-slate-500 tabular-nums font-normal">
-                          ({selectedDeps.length})
+                          ({explicitDeps.length})
                         </span>
                       )}
                     </div>
+                    {explicitDeps.length > 0 && (
+                      <span
+                        className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                          blockingCount > 0 ? 'text-amber-800' : 'text-[#176B68]'
+                        }`}
+                      >
+                        {blockingCount > 0 ? (
+                          <>
+                            <Lock className="w-3 h-3" />
+                            <span>{blockingCount} blocking start</span>
+                          </>
+                        ) : (
+                          <>
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>All predecessors satisfied</span>
+                          </>
+                        )}
+                      </span>
+                    )}
                   </div>
 
-                  {selectedDeps.length > 0 && (
+                  {blockingCount > 0 && (
+                    <div className="px-3 py-2 rounded-md border border-amber-300 bg-amber-50 text-[11px] text-amber-950 flex items-start gap-2">
+                      <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                      <span>
+                        This task is blocked and cannot move to <strong>In Progress</strong>,{' '}
+                        <strong>Under Review</strong>, or <strong>Completed</strong> until its
+                        enforced predecessor tasks reach <strong>Completed</strong>.
+                      </span>
+                    </div>
+                  )}
+
+                  {resolvedDeps.length > 0 && (
                     <div className="space-y-1.5">
-                      {selectedDeps.map((depId) => {
-                        const pred = records.tasks.find((item) => item.id === depId);
-                        if (!pred) return null;
-                        const predPayload = pred.payload as TaskPayload;
+                      {resolvedDeps.map(({ dependency, predecessor, predecessorStatus, isCompleted, isBlocking }) => {
+                        if (!predecessor) return null;
+                        const predPayload = predecessor.payload as TaskPayload;
                         const projTitle =
                           records.projects.find((pr) => pr.id === predPayload.projectId)?.title ||
                           'General';
                         const hasScheduleConflict =
-                          getEffectiveStatus(pred) !== 'Completed' &&
+                          !isCompleted &&
                           Boolean(taskForm.startDate) &&
                           Boolean(predPayload.deadline) &&
                           taskForm.startDate < predPayload.deadline;
 
                         return (
                           <div
-                            key={depId}
-                            className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border text-xs ${
-                              hasScheduleConflict
-                                ? 'bg-rose-50 border-rose-200'
-                                : 'bg-[#F7F8FA] border-[#E5E8EE]'
+                            key={dependency.predecessorTaskId}
+                            className={`flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded border text-xs ${
+                              isBlocking
+                                ? 'bg-amber-50/70 border-amber-300'
+                                : hasScheduleConflict
+                                  ? 'bg-rose-50 border-rose-200'
+                                  : isCompleted
+                                    ? 'bg-[#176B68]/[0.05] border-[#176B68]/30'
+                                    : 'bg-[#F7F8FA] border-[#E5E8EE]'
                             }`}
                           >
                             <div className="min-w-0 flex-1">
                               <div className="font-medium text-[#14263D] truncate flex items-center gap-1.5">
-                                {hasScheduleConflict && (
-                                  <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                                {isBlocking ? (
+                                  <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                                ) : isCompleted ? (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-[#176B68] shrink-0" />
+                                ) : (
+                                  <Unlock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                                 )}
-                                <span className="truncate">{pred.title}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditTask(predecessor)}
+                                  className="truncate hover:underline text-left"
+                                  title="Open predecessor task"
+                                >
+                                  {predecessor.title}
+                                </button>
+                                {hasScheduleConflict && (
+                                  <AlertTriangle
+                                    className="w-3.5 h-3.5 text-rose-600 shrink-0"
+                                    aria-label="Schedule overlap conflict"
+                                  />
+                                )}
                               </div>
-                              <div className="text-[11px] text-slate-500 font-mono truncate">
-                                {projTitle} · Due {formatUKDate(predPayload.deadline)} · {getEffectiveStatus(pred)}
+                              <div className="text-[11px] text-slate-500 font-mono truncate pl-5">
+                                {projTitle} · Due {formatUKDate(predPayload.deadline)} ·{' '}
+                                <span
+                                  className={
+                                    isCompleted
+                                      ? 'text-[#176B68] font-semibold'
+                                      : isBlocking
+                                        ? 'text-amber-800 font-semibold'
+                                        : 'text-slate-600'
+                                  }
+                                >
+                                  {predecessorStatus}
+                                </span>
                                 {hasScheduleConflict ? ' · Starts before predecessor finishes' : ''}
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setTaskForm((prev) => ({
-                                  ...prev,
-                                  dependsOnTaskIds: (prev.dependsOnTaskIds || []).filter(
-                                    (id) => id !== depId
-                                  ),
-                                }))
-                              }
-                              className="p-1 text-slate-400 hover:text-rose-700 shrink-0"
-                              aria-label={`Remove dependency ${pred.title}`}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={dependency.enforceBlocking !== false}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    updateFormDeps(
+                                      explicitDeps.map((d) =>
+                                        d.predecessorTaskId === dependency.predecessorTaskId
+                                          ? { ...d, enforceBlocking: checked }
+                                          : d
+                                      )
+                                    );
+                                  }}
+                                  className="accent-[#14263D]"
+                                />
+                                <span>Block start</span>
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateFormDeps(
+                                    explicitDeps.filter(
+                                      (d) => d.predecessorTaskId !== dependency.predecessorTaskId
+                                    )
+                                  )
+                                }
+                                className="p-1 text-slate-400 hover:text-rose-700 shrink-0"
+                                aria-label={`Remove dependency ${predecessor.title}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
                         );
                       })}
                     </div>
                   )}
 
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <select
                       aria-label="Select predecessor task"
                       value={newDependencyId}
                       onChange={(e) => setNewDependencyId(e.target.value)}
-                      className="flex-1 px-2.5 py-1.5 text-xs border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
+                      className="flex-1 min-w-[210px] px-2.5 py-1.5 text-xs border border-[#E5E8EE] rounded-md bg-white text-[#14263D]"
                     >
-                      <option value="">Select a task that must finish first...</option>
+                      <option value="">Select a predecessor task that must finish first...</option>
                       {candidateTasks.map((cand) => {
                         const cp = cand.payload as TaskPayload;
                         const projName =
                           records.projects.find((pr) => pr.id === cp.projectId)?.title ||
                           'General';
+                        const candStatus = getEffectiveStatus(cand);
                         return (
                           <option key={cand.id} value={cand.id}>
-                            {cand.title} — {projName} (Due {formatUKDate(cp.deadline)})
+                            {cand.title} — {projName} ({candStatus}, Due {formatUKDate(cp.deadline)})
                           </option>
                         );
                       })}
                     </select>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 px-2 py-1.5 border border-[#E5E8EE] rounded-md bg-[#F7F8FA] cursor-pointer whitespace-nowrap">
+                      <input
+                        type="checkbox"
+                        checked={newDependencyEnforce}
+                        onChange={(e) => setNewDependencyEnforce(e.target.checked)}
+                        className="accent-[#14263D]"
+                      />
+                      <span>Block until completed</span>
+                    </label>
                     <button
                       type="button"
                       disabled={!newDependencyId}
                       onClick={() => {
                         if (!newDependencyId) return;
-                        setTaskForm((prev) => ({
-                          ...prev,
-                          dependsOnTaskIds: Array.from(
-                            new Set([...(prev.dependsOnTaskIds || []), newDependencyId])
-                          ),
-                        }));
+                        updateFormDeps([
+                          ...explicitDeps,
+                          {
+                            predecessorTaskId: newDependencyId,
+                            type: 'finish_to_start',
+                            enforceBlocking: newDependencyEnforce,
+                          },
+                        ]);
                         setNewDependencyId('');
                       }}
                       className="px-3 py-1.5 bg-[#F5F1E8] text-xs font-medium rounded-md border border-[#C6A66B]/40 text-[#14263D] disabled:opacity-50 whitespace-nowrap"
@@ -4055,23 +5118,37 @@ export function TeamTasksView() {
 
           {editingTask && (
             <div className="pt-3 border-t border-[#E5E8EE]">
-              <div className="text-xs font-semibold text-[#14263D] mb-2">Task Discussion</div>
+              <div className="text-xs font-semibold text-[#14263D] mb-2">
+                Task Discussion
+                {(taskForm.comments || []).length > 0 && (
+                  <span className="ml-1.5 font-mono font-normal text-slate-500">
+                    ({(taskForm.comments || []).length})
+                  </span>
+                )}
+              </div>
               <div className="flex gap-2 mb-2">
                 <input
                   value={newComment}
                   onChange={(e) => setNewComment(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleAddComment();
+                    }
+                  }}
                   placeholder="Add progress update or @mention..."
                   className="flex-1 px-3 py-1.5 text-xs border border-[#E5E8EE] rounded-md"
                 />
                 <button
                   type="button"
-                  onClick={handleAddComment}
-                  className="px-3 py-1.5 bg-[#F5F1E8] text-xs font-medium rounded-md border border-[#C6A66B]/40"
+                  disabled={savingComment || !newComment.trim()}
+                  onClick={() => void handleAddComment()}
+                  className="px-3 py-1.5 bg-[#F5F1E8] text-xs font-medium rounded-md border border-[#C6A66B]/40 disabled:opacity-50"
                 >
-                  Post
+                  {savingComment ? 'Posting...' : 'Post'}
                 </button>
               </div>
-              <div className="space-y-1.5 max-h-24 overflow-y-auto text-xs">
+              <div className="space-y-1.5 max-h-28 overflow-y-auto text-xs">
                 {(taskForm.comments || []).map((c, idx) => (
                   <div key={idx} className="bg-[#F7F8FA] p-2 rounded">
                     <span className="font-semibold text-[#14263D]">{c.author}</span> ·{' '}
@@ -4142,8 +5219,16 @@ export function TeamTasksView() {
         )}
       </Modal>
 
-      {/* Add Employee Roster Entry Modal (Admin only) */}
-      <Modal isOpen={empModalOpen} onClose={() => setEmpModalOpen(false)} title="Add Team Roster Entry" maxWidth="md">
+      {/* Add / Edit Employee Roster Entry Modal (Admin only) */}
+      <Modal
+        isOpen={empModalOpen}
+        onClose={() => {
+          setEmpModalOpen(false);
+          setEditingEmpId(null);
+        }}
+        title={editingEmpId ? 'Edit Team Roster Entry' : 'Add Team Roster Entry'}
+        maxWidth="md"
+      >
         <form onSubmit={handleSaveEmployee} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Full Name *</label>
@@ -4164,26 +5249,44 @@ export function TeamTasksView() {
               className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
             />
           </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Department</label>
-            <select
-              value={empForm.department}
-              onChange={(e) => setEmpForm({ ...empForm, department: e.target.value as DepartmentName })}
-              className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
-            >
-              {DEPARTMENTS.map((d) => (
-                <option key={d} value={d}>
-                  {d}
-                </option>
-              ))}
-            </select>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Department</label>
+              <select
+                value={empForm.department}
+                onChange={(e) => setEmpForm({ ...empForm, department: e.target.value as DepartmentName })}
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
+              >
+                {DEPARTMENTS.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Role</label>
+              <input
+                value={empForm.role}
+                onChange={(e) => setEmpForm({ ...empForm, role: e.target.value })}
+                placeholder="e.g. Marketing Manager"
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
+              />
+            </div>
           </div>
           <div className="flex justify-end gap-2 pt-3 border-t border-[#E5E8EE]">
-            <button type="button" onClick={() => setEmpModalOpen(false)} className="px-4 py-2 text-xs border border-[#E5E8EE] rounded-md">
+            <button
+              type="button"
+              onClick={() => {
+                setEmpModalOpen(false);
+                setEditingEmpId(null);
+              }}
+              className="px-4 py-2 text-xs border border-[#E5E8EE] rounded-md"
+            >
               Cancel
             </button>
             <button type="submit" className="px-4 py-2 text-xs bg-[#14263D] text-white rounded-md">
-              Save Member
+              {editingEmpId ? 'Update Member' : 'Save Member'}
             </button>
           </div>
         </form>
@@ -4191,11 +5294,14 @@ export function TeamTasksView() {
 
       <CreateTeamAccountModal isOpen={accountModalOpen} onClose={() => setAccountModalOpen(false)} />
 
-      {/* New Project Modal */}
+      {/* Create / Edit Project Modal */}
       <Modal
         isOpen={projectModalOpen}
-        onClose={() => setProjectModalOpen(false)}
-        title="Create Launch / Operational Project"
+        onClose={() => {
+          setProjectModalOpen(false);
+          setEditingProject(null);
+        }}
+        title={editingProject ? 'Edit Project Details' : 'Create Launch / Operational Project'}
         subtitle="Group tasks across workstreams and track milestones on the Gantt timeline"
         maxWidth="md"
       >
@@ -4220,7 +5326,7 @@ export function TeamTasksView() {
               className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
             />
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Start Date</label>
               <input
@@ -4249,11 +5355,27 @@ export function TeamTasksView() {
                 className="w-full px-2.5 py-2 text-xs border border-[#E5E8EE] rounded-md font-mono"
               />
             </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Project Status</label>
+              <select
+                value={projectForm.status}
+                onChange={(e) => setProjectForm({ ...projectForm, status: e.target.value })}
+                className="w-full px-2.5 py-2 text-xs border border-[#E5E8EE] rounded-md bg-white"
+              >
+                <option value="Planned">Planned</option>
+                <option value="In Progress">In Progress</option>
+                <option value="At Risk">At Risk</option>
+                <option value="Completed">Completed</option>
+              </select>
+            </div>
           </div>
           <div className="flex justify-end gap-2 pt-3 border-t border-[#E5E8EE]">
             <button
               type="button"
-              onClick={() => setProjectModalOpen(false)}
+              onClick={() => {
+                setProjectModalOpen(false);
+                setEditingProject(null);
+              }}
               className="px-4 py-2 text-xs border border-[#E5E8EE] rounded-md"
             >
               Cancel
@@ -4263,7 +5385,123 @@ export function TeamTasksView() {
               disabled={savingProject}
               className="px-4 py-2 text-xs bg-[#14263D] text-white rounded-md font-medium disabled:opacity-60"
             >
-              {savingProject ? 'Creating...' : 'Create Project'}
+              {savingProject ? 'Saving...' : editingProject ? 'Update Project' : 'Create Project'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Add / Edit Milestone Modal */}
+      <Modal
+        isOpen={milestoneModalOpen}
+        onClose={() => setMilestoneModalOpen(false)}
+        title={editingMilestoneId ? 'Edit Project Milestone' : 'Add Project Milestone'}
+        subtitle={milestoneProject ? milestoneProject.title : undefined}
+        maxWidth="md"
+      >
+        <form onSubmit={handleSaveMilestone} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1">Milestone Name *</label>
+              <input
+                required
+                value={milestoneForm.name}
+                onChange={(e) => setMilestoneForm({ ...milestoneForm, name: e.target.value })}
+                placeholder="e.g. First FBA Replenishment Dispatch"
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Phase Label</label>
+              <input
+                value={milestoneForm.windowLabel}
+                onChange={(e) => setMilestoneForm({ ...milestoneForm, windowLabel: e.target.value })}
+                placeholder="e.g. Days 1–30"
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Owner</label>
+              <select
+                value={
+                  teamRoster.some((m) => m.name === milestoneForm.owner)
+                    ? milestoneForm.owner
+                    : '__other__'
+                }
+                onChange={(e) => {
+                  if (e.target.value !== '__other__') {
+                    setMilestoneForm({ ...milestoneForm, owner: e.target.value });
+                  }
+                }}
+                className="w-full px-2.5 py-2 text-xs border border-[#E5E8EE] rounded-md bg-white"
+              >
+                {teamRoster.map((m) => (
+                  <option key={m.uid || m.name} value={m.name}>
+                    {m.name}
+                  </option>
+                ))}
+                {!teamRoster.some((m) => m.name === milestoneForm.owner) && (
+                  <option value="__other__">{milestoneForm.owner || 'Project Lead'}</option>
+                )}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Start Date</label>
+              <input
+                type="date"
+                value={milestoneForm.startDate}
+                onChange={(e) => setMilestoneForm({ ...milestoneForm, startDate: e.target.value })}
+                className="w-full px-2.5 py-2 text-xs border border-[#E5E8EE] rounded-md font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">End Date</label>
+              <input
+                type="date"
+                value={milestoneForm.endDate}
+                onChange={(e) => setMilestoneForm({ ...milestoneForm, endDate: e.target.value })}
+                className="w-full px-2.5 py-2 text-xs border border-[#E5E8EE] rounded-md font-mono"
+              />
+            </div>
+          </div>
+          <div>
+            <div className="flex items-center justify-between text-xs mb-1">
+              <span className="font-medium text-slate-700">Completion Progress</span>
+              <span className="font-mono text-[#176B68] font-semibold tabular-nums">
+                {milestoneForm.progressPct}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={milestoneForm.progressPct}
+              onChange={(e) =>
+                setMilestoneForm({
+                  ...milestoneForm,
+                  progressPct: Number(e.target.value),
+                })
+              }
+              className="w-full accent-[#14263D]"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-3 border-t border-[#E5E8EE]">
+            <button
+              type="button"
+              onClick={() => setMilestoneModalOpen(false)}
+              className="px-4 py-2 text-xs border border-[#E5E8EE] rounded-md"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingMilestone}
+              className="px-4 py-2 text-xs bg-[#14263D] text-white rounded-md font-medium disabled:opacity-60"
+            >
+              {savingMilestone ? 'Saving...' : editingMilestoneId ? 'Update Milestone' : 'Save Milestone'}
             </button>
           </div>
         </form>

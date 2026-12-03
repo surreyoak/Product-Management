@@ -15,8 +15,12 @@ import { useWorkspace } from '../../context/WorkspaceContext';
 import { useAuth } from '../../context/AuthContext';
 import { PRODUCT_IMAGES } from '../../lib/seedData';
 import { formatUKDate } from '../../lib/formatters';
-import { TaskPayload, WorkspaceRecord } from '../../types/erp';
+import { TaskChecklistItem, TaskPayload, WorkspaceRecord } from '../../types/erp';
 import { buildTeamRoster } from '../../lib/teamRoster';
+import {
+  getExplicitTaskDependencies,
+  validateStatusAgainstDependencies,
+} from '../../lib/taskDependencies';
 import { Modal } from '../ui/Modal';
 
 export type SocialContentFormat = 'Post' | 'Reel' | 'Carousel' | 'Story';
@@ -116,6 +120,7 @@ export function SocialTaskTracker({
   const [editingPost, setEditingPost] = useState<WorkspaceRecord<SocialPostPayload> | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [trackerError, setTrackerError] = useState<string | null>(null);
   const [newSubtaskText, setNewSubtaskText] = useState<string>('');
 
   // Unified active team roster for assigning / tracking Marketing & Social Media Managers
@@ -327,30 +332,83 @@ export function SocialTaskTracker({
     return 'To Do';
   };
 
+  const findLinkedTask = (socialPostId: string) =>
+    (records.tasks as WorkspaceRecord<TaskPayload & { linkedSocialPostId?: string }>[]).find(
+      (t) => t.payload?.linkedSocialPostId === socialPostId
+    );
+
+  const mergeSyncedChecklist = (
+    socialSubtasks: Array<{ label: string; done: boolean }> | undefined,
+    existingTaskChecklist: TaskChecklistItem[] | undefined
+  ): TaskChecklistItem[] => {
+    const incoming = Array.isArray(socialSubtasks) ? socialSubtasks : [];
+    const existing = Array.isArray(existingTaskChecklist) ? existingTaskChecklist : [];
+    return incoming.map((sub, idx) => {
+      const prev =
+        existing.find((c) => c.label.trim().toLowerCase() === sub.label.trim().toLowerCase()) ||
+        existing[idx];
+      return {
+        id: prev?.id || `sub-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        label: sub.label,
+        done: Boolean(sub.done),
+        ...(prev?.assignee ? { assignee: prev.assignee } : {}),
+        ...(prev?.dueDate ? { dueDate: prev.dueDate } : {}),
+        ...(prev?.timeSpentHours && prev.timeSpentHours > 0
+          ? { timeSpentHours: prev.timeSpentHours }
+          : {}),
+      };
+    });
+  };
+
+  const validateLinkedTaskTransition = (
+    socialPostId: string,
+    nextSocialStatus: string
+  ): { allowed: true } | { allowed: false; reason: string } => {
+    const linked = findLinkedTask(socialPostId);
+    if (!linked) return { allowed: true };
+    const nextTaskStatus = mapSocialStatusToTaskStatus(nextSocialStatus);
+    if (linked.status === nextTaskStatus) return { allowed: true };
+    return validateStatusAgainstDependencies(
+      linked.title,
+      nextTaskStatus,
+      getExplicitTaskDependencies(linked),
+      records.tasks,
+      (item) => item.status
+    );
+  };
+
   const syncLinkedTask = async (
     socialPostId: string,
     title: string,
     socialStatus: string,
     payload: SocialPostPayload
   ) => {
-    const linked = (records.tasks as WorkspaceRecord<TaskPayload & { linkedSocialPostId?: string }>[]).find(
-      (t) => t.payload?.linkedSocialPostId === socialPostId
-    );
+    const linked = findLinkedTask(socialPostId);
     if (!linked) return;
+    const chosenMember = teamMembers.find((m) => m.name === payload.assignedTo);
+    const mergedChecklist = mergeSyncedChecklist(payload.subtasks, linked.payload.checklist);
     await updateRecord('tasks', linked.id, {
       title: `[${resolveFormat(payload)} · ${payload.platform}] ${title}`,
       status: mapSocialStatusToTaskStatus(socialStatus),
       payload: {
         ...linked.payload,
         assignedTo: payload.assignedTo || linked.payload.assignedTo,
+        ...(chosenMember?.uid ? { assignedToUid: chosenMember.uid } : {}),
+        ...(chosenMember?.role ? { assignedToRole: chosenMember.role } : {}),
         deadline: payload.scheduledDate || linked.payload.deadline,
         priority: payload.priority || linked.payload.priority,
-        checklist: payload.subtasks || linked.payload.checklist,
+        checklist: mergedChecklist,
       },
     });
   };
 
   const handleStageChange = async (item: WorkspaceRecord<SocialPostPayload>, nextStatus: string) => {
+    const depCheck = validateLinkedTaskTransition(item.id, nextStatus);
+    if (!depCheck.allowed) {
+      setTrackerError(depCheck.reason);
+      return;
+    }
+    setTrackerError(null);
     await updateRecord('social_posts', item.id, { status: nextStatus });
     await syncLinkedTask(item.id, item.title, nextStatus, item.payload);
   };
@@ -398,6 +456,12 @@ export function SocialTaskTracker({
       };
 
       if (editingPost) {
+        const depCheck = validateLinkedTaskTransition(editingPost.id, form.status);
+        if (!depCheck.allowed) {
+          setFormError(depCheck.reason);
+          setSaving(false);
+          return;
+        }
         await updateRecord('social_posts', editingPost.id, {
           title: form.title.trim(),
           status: form.status,
@@ -432,7 +496,7 @@ export function SocialTaskTracker({
             deadline: form.scheduledDate,
             estimatedHours: form.contentFormat === 'Reel' ? 3 : 1.5,
             actualHours: 0,
-            checklist: form.subtasks,
+            checklist: mergeSyncedChecklist(form.subtasks, undefined),
             comments: [],
             linkedSocialPostId: socialId,
           };
@@ -573,6 +637,19 @@ export function SocialTaskTracker({
           </button>
         </div>
       </div>
+
+      {trackerError && (
+        <div className="mx-5 mt-4 p-3 rounded-md bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-center justify-between gap-2">
+          <span>{trackerError}</span>
+          <button
+            type="button"
+            onClick={() => setTrackerError(null)}
+            className="font-medium hover:underline shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Admin Accountability Strip: Posts & Reels Created per Social Media Manager */}
       <div className="bg-[#F7F8FA] border-b border-[#E5E8EE] px-5 py-3.5">

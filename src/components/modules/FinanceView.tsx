@@ -36,11 +36,27 @@ export function FinanceView() {
     type: 'Income',
     description: '',
     channel: 'Amazon UK FBA',
-    sku: 'INH-MVG-060',
+    sku: '',
     amountGbp: 0,
     vatTreatment: 'Standard 20%',
     reference: '',
   });
+
+  const openNewTxModal = () => {
+    const firstSku = String((records.inventory[0]?.payload as InventoryPayload | undefined)?.sku || '');
+    setTxForm({
+      txDate: new Date().toISOString().slice(0, 10),
+      category: 'Sales Revenue',
+      type: 'Income',
+      description: '',
+      channel: 'Amazon UK FBA',
+      sku: firstSku,
+      amountGbp: 0,
+      vatTreatment: 'Standard 20%',
+      reference: '',
+    });
+    setModalOpen(true);
+  };
 
   // UK Product Profitability Calculator State
   const [calcInput, setCalcInput] = useState({
@@ -174,7 +190,7 @@ export function FinanceView() {
             </button>
             <button
               type="button"
-              onClick={() => setModalOpen(true)}
+              onClick={openNewTxModal}
               className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#14263D] text-white rounded-md text-xs font-medium hover:bg-[#1e3757]"
             >
               <Plus className="w-3.5 h-3.5 text-[#C6A66B]" />
@@ -377,6 +393,26 @@ export function FinanceView() {
               <label className="block text-xs font-medium text-slate-700 mb-1">Date</label>
               <input type="date" value={txForm.txDate} onChange={(e) => setTxForm({ ...txForm, txDate: e.target.value })} className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md" />
             </div>
+            {records.inventory.length > 0 && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">SKU (Optional)</label>
+                <select
+                  value={txForm.sku}
+                  onChange={(e) => setTxForm({ ...txForm, sku: e.target.value })}
+                  className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md bg-white"
+                >
+                  <option value="">General / All SKUs</option>
+                  {records.inventory.map((inv) => {
+                    const invSku = (inv.payload as InventoryPayload).sku;
+                    return (
+                      <option key={inv.id} value={invSku}>
+                        {invSku} — {inv.title}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            )}
           </div>
           <div className="flex justify-end gap-2 pt-3 border-t border-[#E5E8EE]">
             <button type="button" onClick={() => setModalOpen(false)} className="px-4 py-2 text-xs border border-[#E5E8EE] rounded-md">

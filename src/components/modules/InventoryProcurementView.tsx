@@ -18,9 +18,12 @@ export function InventoryView() {
   const [aiNote, setAiNote] = useState<string | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
 
+  const isoOffset = (days: number) =>
+    new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+
   const [form, setForm] = useState<InventoryPayload & { title: string }>({
     title: '',
-    sku: 'INH-MVG-060',
+    sku: '',
     barcode: '',
     availableStock: 0,
     reservedStock: 0,
@@ -29,8 +32,8 @@ export function InventoryView() {
     incomingStock: 0,
     damagedStock: 0,
     batchNumber: '',
-    expiryDate: '2028-12-31',
-    manufacturingDate: '2026-11-01',
+    expiryDate: isoOffset(365),
+    manufacturingDate: isoOffset(-30),
     unitCostGbp: 4.1,
     location: 'Amazon BHX4 + London 3PL',
     safetyStock: 200,
@@ -381,18 +384,39 @@ const PO_STATUSES = ['Draft', 'Pending Approval', 'Approved', 'Sent to Supplier'
 export function PurchaseOrdersView() {
   const { records, createRecord, updateRecord, deleteRecord, submitApproval, isLoading } = useWorkspace();
   const [modalOpen, setModalOpen] = useState(false);
+  const isoOffset = (days: number) =>
+    new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+
   const [form, setForm] = useState({
-    poNumber: `PO-2026-${Math.floor(1000 + Math.random() * 9000)}`,
-    supplierName: 'British VitaTech',
-    productName: 'Adult Multivitamin Gummies',
-    sku: 'INH-MVG-060',
+    poNumber: `PO-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
+    supplierName: '',
+    productName: '',
+    sku: '',
     quantity: 1000,
     unitCostGbp: 3.45,
     depositPaidGbp: 0,
-    expectedDelivery: '2027-01-15',
+    expectedDelivery: isoOffset(30),
     status: 'Draft',
     notes: '',
   });
+
+  const openNewPoModal = () => {
+    const firstSup = records.suppliers[0];
+    const firstInv = records.inventory[0];
+    setForm({
+      poNumber: `PO-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
+      supplierName: firstSup?.title || '',
+      productName: firstInv?.title || '',
+      sku: (firstInv?.payload as InventoryPayload | undefined)?.sku || '',
+      quantity: 1000,
+      unitCostGbp: Number((firstInv?.payload as InventoryPayload | undefined)?.unitCostGbp || 3.45),
+      depositPaidGbp: 0,
+      expectedDelivery: isoOffset(30),
+      status: 'Draft',
+      notes: '',
+    });
+    setModalOpen(true);
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -400,7 +424,7 @@ export function PurchaseOrdersView() {
     const balanceDueGbp = totalCostGbp - form.depositPaidGbp;
     const id = await createRecord(
       'purchase_orders',
-      `${form.poNumber} · ${form.supplierName}`,
+      `${form.poNumber} · ${form.supplierName || 'Supplier'}`,
       'purchase-orders',
       form.status,
       { ...form, totalCostGbp, balanceDueGbp }
@@ -511,7 +535,7 @@ export function PurchaseOrdersView() {
         actions={
           <button
             type="button"
-            onClick={() => setModalOpen(true)}
+            onClick={openNewPoModal}
             className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#14263D] text-white rounded-md text-xs font-medium hover:bg-[#1e3757]"
           >
             <Plus className="w-3.5 h-3.5 text-[#C6A66B]" />
@@ -544,20 +568,72 @@ export function PurchaseOrdersView() {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Supplier</label>
-              <input
-                value={form.supplierName}
-                onChange={(e) => setForm({ ...form, supplierName: e.target.value })}
-                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
-              />
+              <label className="block text-xs font-medium text-slate-700 mb-1">Supplier *</label>
+              {records.suppliers.length > 0 ? (
+                <select
+                  value={records.suppliers.some((s) => s.title === form.supplierName) ? form.supplierName : '__custom__'}
+                  onChange={(e) => {
+                    if (e.target.value !== '__custom__') {
+                      setForm({ ...form, supplierName: e.target.value });
+                    }
+                  }}
+                  className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md bg-white"
+                >
+                  {records.suppliers.map((s) => (
+                    <option key={s.id} value={s.title}>
+                      {s.title}
+                    </option>
+                  ))}
+                  {!records.suppliers.some((s) => s.title === form.supplierName) && (
+                    <option value="__custom__">{form.supplierName || 'Select supplier...'}</option>
+                  )}
+                </select>
+              ) : (
+                <input
+                  required
+                  value={form.supplierName}
+                  onChange={(e) => setForm({ ...form, supplierName: e.target.value })}
+                  placeholder="Enter supplier name..."
+                  className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
+                />
+              )}
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Product</label>
-              <input
-                value={form.productName}
-                onChange={(e) => setForm({ ...form, productName: e.target.value })}
-                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
-              />
+              <label className="block text-xs font-medium text-slate-700 mb-1">Product *</label>
+              {records.inventory.length > 0 ? (
+                <select
+                  value={records.inventory.some((i) => i.title === form.productName) ? form.productName : '__custom__'}
+                  onChange={(e) => {
+                    const inv = records.inventory.find((i) => i.title === e.target.value);
+                    if (!inv) return;
+                    const p = inv.payload as InventoryPayload;
+                    setForm({
+                      ...form,
+                      productName: inv.title,
+                      sku: p.sku || form.sku,
+                      unitCostGbp: Number(p.unitCostGbp || form.unitCostGbp),
+                    });
+                  }}
+                  className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md bg-white"
+                >
+                  {records.inventory.map((i) => (
+                    <option key={i.id} value={i.title}>
+                      {i.title} ({(i.payload as InventoryPayload).sku})
+                    </option>
+                  ))}
+                  {!records.inventory.some((i) => i.title === form.productName) && (
+                    <option value="__custom__">{form.productName || 'Select SKU...'}</option>
+                  )}
+                </select>
+              ) : (
+                <input
+                  required
+                  value={form.productName}
+                  onChange={(e) => setForm({ ...form, productName: e.target.value })}
+                  placeholder="Product name..."
+                  className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md"
+                />
+              )}
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
@@ -615,18 +691,45 @@ export function OrdersView() {
     orderRef: `ORD-${Date.now().toString().slice(-5)}`,
     channel: 'Amazon UK FBA',
     customerName: '',
-    sku: 'INH-MVG-060',
-    productName: 'Adult Multivitamin Gummies',
+    sku: '',
+    productName: '',
     quantity: 1,
-    grossAmountGbp: 18.99,
-    vatAmountGbp: 3.17,
-    platformFeeGbp: 2.85,
-    fulfilmentFeeGbp: 2.9,
-    cogsGbp: 4.1,
-    netProfitGbp: 5.97,
+    grossAmountGbp: 0,
+    vatAmountGbp: 0,
+    platformFeeGbp: 0,
+    fulfilmentFeeGbp: 0,
+    cogsGbp: 0,
+    netProfitGbp: 0,
     orderDate: new Date().toISOString().slice(0, 10),
     paymentStatus: 'Paid',
   });
+
+  const openNewOrderModal = () => {
+    const firstInv = records.inventory[0];
+    const invPayload = firstInv?.payload as InventoryPayload | undefined;
+    const matchedListing = records.amazon_listings.find(
+      (l) => (l.payload as { sku?: string })?.sku === invPayload?.sku
+    );
+    const unitPrice = Number((matchedListing?.payload as { priceGbp?: number } | undefined)?.priceGbp || 18.99);
+    const unitCost = Number(invPayload?.unitCostGbp || 4.1);
+    setForm({
+      orderRef: `ORD-${Date.now().toString().slice(-5)}`,
+      channel: 'Amazon UK FBA',
+      customerName: '',
+      sku: invPayload?.sku || '',
+      productName: firstInv?.title || matchedListing?.title || '',
+      quantity: 1,
+      grossAmountGbp: unitPrice,
+      vatAmountGbp: Number(((unitPrice * 20) / 120).toFixed(2)),
+      platformFeeGbp: Number((unitPrice * 0.15).toFixed(2)),
+      fulfilmentFeeGbp: 2.9,
+      cogsGbp: unitCost,
+      netProfitGbp: 0,
+      orderDate: new Date().toISOString().slice(0, 10),
+      paymentStatus: 'Paid',
+    });
+    setModalOpen(true);
+  };
 
   const filtered = records.orders.filter((o) => channelFilter === 'All' || o.payload.channel === channelFilter);
 
@@ -735,7 +838,7 @@ export function OrdersView() {
             </button>
             <button
               type="button"
-              onClick={() => setModalOpen(true)}
+              onClick={openNewOrderModal}
               className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#14263D] text-white rounded-md text-xs font-medium hover:bg-[#1e3757]"
             >
               <Plus className="w-3.5 h-3.5 text-[#C6A66B]" />
@@ -793,8 +896,32 @@ export function OrdersView() {
                 <option value="TikTok Shop">TikTok Shop</option>
               </select>
             </div>
+            {records.inventory.length > 0 && (
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">Product / SKU</label>
+                <select
+                  value={records.inventory.some((i) => i.title === form.productName) ? form.productName : '__custom__'}
+                  onChange={(e) => {
+                    const inv = records.inventory.find((i) => i.title === e.target.value);
+                    if (!inv) return;
+                    const p = inv.payload as InventoryPayload;
+                    setForm({ ...form, productName: inv.title, sku: p.sku || form.sku, cogsGbp: Number(p.unitCostGbp || form.cogsGbp) });
+                  }}
+                  className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md bg-white"
+                >
+                  {records.inventory.map((i) => (
+                    <option key={i.id} value={i.title}>
+                      {i.title} ({(i.payload as InventoryPayload).sku})
+                    </option>
+                  ))}
+                  {!records.inventory.some((i) => i.title === form.productName) && (
+                    <option value="__custom__">{form.productName || 'Select SKU...'}</option>
+                  )}
+                </select>
+              </div>
+            )}
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Customer</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Customer *</label>
               <input
                 required
                 value={form.customerName}

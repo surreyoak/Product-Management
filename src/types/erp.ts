@@ -465,6 +465,14 @@ export interface TaskChecklistItem {
   timeSpentHours?: number;
 }
 
+export type TaskDependencyType = 'finish_to_start';
+
+export interface TaskDependency {
+  predecessorTaskId: string;
+  type: TaskDependencyType;
+  enforceBlocking: boolean;
+}
+
 export interface TaskPayload {
   description: string;
   department: DepartmentName;
@@ -483,6 +491,7 @@ export interface TaskPayload {
   comments: Array<{ author: string; date: string; text: string }>;
   attachments?: TaskAttachment[];
   dependsOnTaskIds?: string[];
+  dependencies?: TaskDependency[];
   completionNotes?: string;
 }
 

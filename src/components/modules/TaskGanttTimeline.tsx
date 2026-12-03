@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Calendar,
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   GitBranch,
   Link2,
+  Lock,
   Plus,
   Unlink,
 } from 'lucide-react';
@@ -19,13 +22,16 @@ import {
 import { formatUKDate } from '../../lib/formatters';
 import {
   addDaysIso,
+  computeOptimalSchedulePlan,
   diffDaysIso,
+  getBlockingPredecessors,
   getDownstreamTaskIds,
   getNormalizedTaskDates,
   getTaskDependencies,
   getUpstreamTaskIds,
   hasFinishToStartConflict,
   isValidIsoDate,
+  ScheduledTaskProposal,
   wouldCreateDependencyCycle,
 } from '../../lib/taskDependencies';
 
@@ -56,6 +62,13 @@ interface TaskGanttTimelineProps {
   onUpdateTaskDependencies: (
     task: WorkspaceRecord<TaskPayload>,
     nextDependsOnTaskIds: string[]
+  ) => Promise<void>;
+  onAutoScheduleTasks?: (
+    updates: Array<{
+      task: WorkspaceRecord<TaskPayload>;
+      startDate: string;
+      deadline: string;
+    }>
   ) => Promise<void>;
   onCreateTaskForProject: (projectId: string) => void;
 }
@@ -97,7 +110,8 @@ function formatMonthHeader(iso: string): string {
 function getBarVisuals(
   status: string,
   isOverdue: boolean,
-  hasConflict: boolean
+  hasConflict: boolean,
+  isDependencyBlocked: boolean
 ): { barClass: string; fillClass: string; badgeText: string | null } {
   if (status === 'Completed') {
     return {
@@ -113,11 +127,22 @@ function getBarVisuals(
       badgeText: 'Cancelled',
     };
   }
-  if (status === 'Blocked' || hasConflict || isOverdue) {
+  if (hasConflict || isOverdue) {
     return {
       barClass: 'bg-rose-50 border-rose-500 text-rose-900',
       fillClass: 'bg-rose-600',
-      badgeText: status === 'Blocked' ? 'Blocked' : hasConflict ? 'Conflict' : 'Overdue',
+      badgeText: isDependencyBlocked
+        ? 'Blocked'
+        : hasConflict
+          ? 'Conflict'
+          : 'Overdue',
+    };
+  }
+  if (status === 'Blocked' || isDependencyBlocked) {
+    return {
+      barClass: 'bg-amber-50 border-amber-500 text-amber-950 border-dashed',
+      fillClass: 'bg-amber-500',
+      badgeText: 'Blocked',
     };
   }
   if (status === 'Under Review') {
@@ -150,6 +175,7 @@ export function TaskGanttTimeline({
   onSelectTask,
   onUpdateTaskDates,
   onUpdateTaskDependencies,
+  onAutoScheduleTasks,
   onCreateTaskForProject,
 }: TaskGanttTimelineProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -162,6 +188,8 @@ export function TaskGanttTimeline({
   const [linkingTargetTaskId, setLinkingTargetTaskId] = useState<string | null>(null);
   const [timelineNotice, setTimelineNotice] = useState<string | null>(null);
   const [dragState, setDragState] = useState<DragState | null>(null);
+  const [showSchedulePreview, setShowSchedulePreview] = useState<boolean>(false);
+  const [applyingSchedule, setApplyingSchedule] = useState<boolean>(false);
   const [hoveredMilestone, setHoveredMilestone] = useState<{
     milestone: ProjectMilestone;
     projectTitle: string;
@@ -237,6 +265,23 @@ export function TaskGanttTimeline({
     return result;
   }, [projects, tasks, projectFilter, todayIso]);
 
+  const scheduleProposals = useMemo(() => {
+    const visibleIds = new Set<string>();
+    for (const grp of projectGroups) {
+      for (const t of grp.tasks) visibleIds.add(t.id);
+    }
+    if (visibleIds.size === 0) return [];
+    return computeOptimalSchedulePlan(allTasks, todayIso, getEffectiveStatus, visibleIds);
+  }, [projectGroups, allTasks, todayIso, getEffectiveStatus]);
+
+  const proposalByTaskId = useMemo(() => {
+    const map = new Map<string, ScheduledTaskProposal>();
+    for (const prop of scheduleProposals) {
+      map.set(prop.task.id, prop);
+    }
+    return map;
+  }, [scheduleProposals]);
+
   // Flatten into positioned rows for precise SVG arrow coordinates
   const { rows, rowYByTaskId, totalHeight } = useMemo(() => {
     const list: TimelineRow[] = [];
@@ -307,6 +352,13 @@ export function TaskGanttTimeline({
         const d = getNormalizedTaskDates(t, todayIso);
         expand(d.startDate);
         expand(d.deadline);
+        if (showSchedulePreview) {
+          const prop = proposalByTaskId.get(t.id);
+          if (prop) {
+            expand(prop.suggestedStartDate);
+            expand(prop.suggestedDeadline);
+          }
+        }
       }
     }
 
@@ -314,7 +366,7 @@ export function TaskGanttTimeline({
     const paddedEnd = addDaysIso(maxIso, 14);
     const days = Math.max(30, diffDaysIso(paddedStart, paddedEnd) + 1);
     return { windowStartIso: paddedStart, totalDays: days };
-  }, [projectGroups, todayIso]);
+  }, [projectGroups, todayIso, showSchedulePreview, proposalByTaskId]);
 
   const timelineWidth = totalDays * pxPerDay;
   const todayOffsetPx = diffDaysIso(windowStartIso, todayIso) * pxPerDay;
@@ -571,6 +623,7 @@ export function TaskGanttTimeline({
     let totalDeps = 0;
     let conflicts = 0;
     let overdueCount = 0;
+    let blockedCount = 0;
 
     for (const grp of projectGroups) {
       for (const t of grp.tasks) {
@@ -585,6 +638,13 @@ export function TaskGanttTimeline({
         }
         const deps = getTaskDependencies(t);
         totalDeps += deps.length;
+        if (
+          status !== 'Completed' &&
+          status !== 'Cancelled' &&
+          getBlockingPredecessors(t, allTasks, getEffectiveStatus).length > 0
+        ) {
+          blockedCount += 1;
+        }
         for (const predId of deps) {
           const pred = allTasksById.get(predId);
           if (
@@ -604,8 +664,9 @@ export function TaskGanttTimeline({
       totalDeps,
       conflicts,
       overdueCount,
+      blockedCount,
     };
-  }, [projectGroups, allTasksById, todayIso, getEffectiveStatus]);
+  }, [projectGroups, allTasks, allTasksById, todayIso, getEffectiveStatus]);
 
   const handleLinkClick = async (candidatePred: WorkspaceRecord<TaskPayload>) => {
     if (!linkingTargetTaskId) return;
@@ -667,6 +728,15 @@ export function TaskGanttTimeline({
             <span>{stats.projectCount} projects</span>
             <span aria-hidden="true">·</span>
             <span>{stats.totalDeps} dependencies</span>
+            {stats.blockedCount > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1 text-amber-800 font-medium">
+                  <Lock className="w-3 h-3" />
+                  {stats.blockedCount} blocked
+                </span>
+              </>
+            )}
             {stats.overdueCount > 0 && (
               <>
                 <span aria-hidden="true">·</span>
@@ -738,6 +808,41 @@ export function TaskGanttTimeline({
 
           <button
             type="button"
+            onClick={() => {
+              if (scheduleProposals.length === 0) {
+                setTimelineNotice(
+                  'All visible tasks already start on or after their optimal predecessor completion dates.'
+                );
+                setShowSchedulePreview(false);
+              } else {
+                setShowSchedulePreview((v) => !v);
+              }
+            }}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-medium transition-colors ${
+              showSchedulePreview && scheduleProposals.length > 0
+                ? 'bg-[#14263D] border-[#14263D] text-white'
+                : scheduleProposals.length > 0
+                  ? 'bg-[#F5F1E8] border-[#C6A66B]/60 text-[#14263D] hover:bg-[#ebe3d0]'
+                  : 'bg-white border-[#E5E8EE] text-slate-500 hover:text-[#14263D]'
+            }`}
+            title="Suggest optimal start dates from task duration and predecessor completion dates"
+          >
+            <Clock
+              className={`w-3.5 h-3.5 ${
+                showSchedulePreview && scheduleProposals.length > 0
+                  ? 'text-[#C6A66B]'
+                  : 'text-[#176B68]'
+              }`}
+            />
+            <span>
+              {scheduleProposals.length > 0
+                ? `Auto-Schedule (${scheduleProposals.length})`
+                : 'Schedule Optimal'}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={scrollToToday}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#E5E8EE] bg-white text-xs font-medium text-[#14263D] hover:bg-[#F7F8FA]"
           >
@@ -746,6 +851,132 @@ export function TaskGanttTimeline({
           </button>
         </div>
       </div>
+
+      {/* Auto-Schedule Suggestions Preview Drawer */}
+      {showSchedulePreview && scheduleProposals.length > 0 && (
+        <div className="px-4 py-3 bg-[#F5F1E8]/60 border-b border-[#C6A66B]/50 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-[#14263D] flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-[#176B68]" />
+                <span>
+                  Suggested Optimal Start Dates ({scheduleProposals.length}{' '}
+                  {scheduleProposals.length === 1 ? 'task' : 'tasks'})
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 mt-0.5">
+                Computed from task duration and upstream predecessor completion dates. Dashed teal outlines on the timeline preview proposed dates.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={applyingSchedule}
+                onClick={async () => {
+                  const updates = scheduleProposals.map((prop) => ({
+                    task: prop.task,
+                    startDate: prop.suggestedStartDate,
+                    deadline: prop.suggestedDeadline,
+                  }));
+                  setApplyingSchedule(true);
+                  try {
+                    if (onAutoScheduleTasks) {
+                      await onAutoScheduleTasks(updates);
+                    } else {
+                      for (const u of updates) {
+                        await onUpdateTaskDates(u.task, u.startDate, u.deadline);
+                      }
+                    }
+                    setTimelineNotice(
+                      `Applied optimal schedule to ${updates.length} ${
+                        updates.length === 1 ? 'task' : 'tasks'
+                      }.`
+                    );
+                    setShowSchedulePreview(false);
+                  } finally {
+                    setApplyingSchedule(false);
+                  }
+                }}
+                className="px-3 py-1.5 bg-[#14263D] text-white rounded-md text-xs font-medium hover:bg-[#1e3757] disabled:opacity-50"
+              >
+                {applyingSchedule
+                  ? 'Applying...'
+                  : `Apply All (${scheduleProposals.length})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSchedulePreview(false)}
+                className="px-2.5 py-1.5 bg-white border border-[#E5E8EE] rounded-md text-xs font-medium text-slate-600 hover:text-[#14263D]"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+            {scheduleProposals.map((prop) => (
+              <div
+                key={prop.task.id}
+                className={`bg-white border rounded-md px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+                  prop.hadConflict ? 'border-rose-300' : 'border-[#E5E8EE]'
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium text-[#14263D] truncate flex items-center gap-1.5">
+                    {prop.hadConflict && (
+                      <AlertTriangle className="w-3 h-3 text-rose-600 shrink-0" />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onSelectTask(prop.task)}
+                      className="truncate hover:underline text-left"
+                    >
+                      {prop.task.title}
+                    </button>
+                  </div>
+                  <div className="text-[11px] font-mono tabular-nums text-slate-500 flex flex-wrap items-center gap-1 mt-0.5">
+                    <span className="line-through text-slate-400">
+                      {formatUKDate(prop.currentStartDate)}–{formatUKDate(prop.currentDeadline)}
+                    </span>
+                    <ArrowRight className="w-3 h-3 text-[#176B68] shrink-0" />
+                    <span className="font-semibold text-[#176B68]">
+                      {formatUKDate(prop.suggestedStartDate)}–{formatUKDate(prop.suggestedDeadline)}
+                    </span>
+                    <span className="text-slate-400">({prop.durationDays}d)</span>
+                  </div>
+                  <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                    {prop.reason}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={applyingSchedule}
+                  onClick={async () => {
+                    setApplyingSchedule(true);
+                    try {
+                      await onUpdateTaskDates(
+                        prop.task,
+                        prop.suggestedStartDate,
+                        prop.suggestedDeadline
+                      );
+                      setTimelineNotice(
+                        `Updated "${prop.task.title}" to start ${formatUKDate(
+                          prop.suggestedStartDate
+                        )} (${prop.durationDays}d).`
+                      );
+                    } finally {
+                      setApplyingSchedule(false);
+                    }
+                  }}
+                  className="px-2 py-1 border border-[#E5E8EE] bg-[#F7F8FA] hover:bg-[#14263D] hover:text-white rounded text-[11px] font-medium text-[#14263D] shrink-0 transition-colors"
+                >
+                  Apply
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Interactive Linking Banner */}
       {linkingTargetTask && (
@@ -796,8 +1027,12 @@ export function TaskGanttTimeline({
             <span>Under Review</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-xs bg-amber-50 border border-dashed border-amber-500 inline-block" />
+            <span>Dependency Blocked</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-xs bg-rose-600 inline-block" />
-            <span>Blocked / Overdue / Conflict</span>
+            <span>Overdue / Conflict</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-2 h-2 rotate-45 bg-[#C6A66B] border border-[#14263D] inline-block" />
@@ -1148,6 +1383,11 @@ export function TaskGanttTimeline({
                   );
                 });
                 const hasConflict = conflictingDeps.length > 0;
+                const blockingDeps =
+                  status !== 'Completed' && status !== 'Cancelled'
+                    ? getBlockingPredecessors(task, allTasks, getEffectiveStatus)
+                    : [];
+                const isDependencyBlocked = blockingDeps.length > 0;
 
                 const startOffsetPx =
                   diffDaysIso(windowStartIso, dates.startDate) * pxPerDay;
@@ -1173,7 +1413,8 @@ export function TaskGanttTimeline({
                 const { barClass, fillClass, badgeText } = getBarVisuals(
                   status,
                   isOverdue,
-                  hasConflict
+                  hasConflict,
+                  isDependencyBlocked
                 );
 
                 const isDimmed = Boolean(activeChain && !activeChain.has(task.id));
@@ -1195,16 +1436,26 @@ export function TaskGanttTimeline({
                         ? 'bg-[#F5F1E8]/80'
                         : isDimmed
                           ? 'opacity-45 bg-white'
-                          : 'bg-white hover:bg-[#F7F8FA]/70'
+                          : isDependencyBlocked
+                            ? 'bg-amber-50/35 hover:bg-amber-50/60'
+                            : 'bg-white hover:bg-[#F7F8FA]/70'
                     }`}
                   >
                     {/* Sticky Left Task Label Cell */}
                     <div
                       style={{ width: LEFT_PANE_WIDTH }}
-                      className="sticky left-0 z-20 shrink-0 bg-white border-r border-[#E5E8EE] px-3 flex items-center justify-between gap-2"
+                      className={`sticky left-0 z-20 shrink-0 border-r border-[#E5E8EE] px-3 flex items-center justify-between gap-2 ${
+                        isDependencyBlocked ? 'bg-amber-50/75' : 'bg-white'
+                      }`}
                     >
                       <div className="min-w-0 flex-1 pl-3">
                         <div className="flex items-center gap-1.5">
+                          {isDependencyBlocked && !linkingTargetTaskId && (
+                            <Lock
+                              className="w-3 h-3 text-amber-700 shrink-0"
+                              aria-label="Blocked by incomplete predecessor"
+                            />
+                          )}
                           {linkingTargetTaskId && linkingTargetTaskId !== task.id ? (
                             <button
                               type="button"
@@ -1240,12 +1491,18 @@ export function TaskGanttTimeline({
                               <span aria-hidden="true">·</span>
                               <span
                                 className={`font-mono tabular-nums shrink-0 ${
-                                  hasConflict ? 'text-rose-700 font-semibold' : 'text-[#176B68]'
+                                  hasConflict
+                                    ? 'text-rose-700 font-semibold'
+                                    : isDependencyBlocked
+                                      ? 'text-amber-800 font-semibold'
+                                      : 'text-[#176B68]'
                                 }`}
                               >
-                                {hasConflict
-                                  ? `Conflict (${deps.length})`
-                                  : `${deps.length} dep${deps.length > 1 ? 's' : ''}`}
+                                {isDependencyBlocked
+                                  ? `Blocked (${blockingDeps.length})`
+                                  : hasConflict
+                                    ? `Conflict (${deps.length})`
+                                    : `${deps.length} dep${deps.length > 1 ? 's' : ''}`}
                               </span>
                             </>
                           )}
@@ -1285,6 +1542,25 @@ export function TaskGanttTimeline({
                       style={{ width: timelineWidth }}
                       className="relative shrink-0 flex items-center"
                     >
+                      {showSchedulePreview &&
+                        (() => {
+                          const prop = proposalByTaskId.get(task.id);
+                          if (!prop) return null;
+                          const propLeft =
+                            diffDaysIso(windowStartIso, prop.suggestedStartDate) * pxPerDay;
+                          const propDays = Math.max(
+                            1,
+                            diffDaysIso(prop.suggestedStartDate, prop.suggestedDeadline) + 1
+                          );
+                          const propWidth = Math.max(22, propDays * pxPerDay);
+                          return (
+                            <div
+                              style={{ left: propLeft, width: propWidth }}
+                              title={`Suggested: ${formatUKDate(prop.suggestedStartDate)} – ${formatUKDate(prop.suggestedDeadline)}`}
+                              className="absolute h-8 rounded border border-dashed border-[#176B68] bg-[#176B68]/10 pointer-events-none z-10"
+                            />
+                          );
+                        })()}
                       <div
                         style={{
                           left: startOffsetPx,
@@ -1315,7 +1591,13 @@ export function TaskGanttTimeline({
                               : 'cursor-pointer hover:ring-2 hover:ring-[#14263D]'
                             : 'cursor-grab active:cursor-grabbing hover:shadow-sm'
                         } ${barClass}`}
-                        title={`${task.title} (${formatUKDate(dates.startDate)} – ${formatUKDate(dates.deadline)}) · ${status}`}
+                        title={`${task.title} (${formatUKDate(dates.startDate)} – ${formatUKDate(dates.deadline)}) · ${status}${
+                          isDependencyBlocked
+                            ? ` · Blocked by: ${blockingDeps
+                                .map((b) => b.predecessor?.title || b.dependency.predecessorTaskId)
+                                .join(', ')}`
+                            : ''
+                        }`}
                       >
                         {/* Internal Progress Fill */}
                         {progressPct > 0 && (
@@ -1350,6 +1632,9 @@ export function TaskGanttTimeline({
                         <div className="relative z-10 flex items-center gap-1.5 px-1.5 min-w-0 flex-1 text-[11px] font-medium truncate">
                           {status === 'Completed' && (
                             <Check className="w-3 h-3 text-[#176B68] shrink-0" />
+                          )}
+                          {isDependencyBlocked && (
+                            <Lock className="w-3 h-3 text-amber-800 shrink-0" />
                           )}
                           {hasConflict && (
                             <AlertTriangle className="w-3 h-3 text-rose-700 shrink-0" />
@@ -1399,13 +1684,13 @@ export function TaskGanttTimeline({
                             {badgeText && barWidthPx <= 120 && (
                               <span
                                 className={
-                                  badgeText === 'Overdue' ||
-                                  badgeText === 'Blocked' ||
-                                  badgeText === 'Conflict'
+                                  badgeText === 'Overdue' || badgeText === 'Conflict'
                                     ? 'text-rose-700 font-medium'
-                                    : badgeText === 'Done'
-                                      ? 'text-[#176B68] font-medium'
-                                      : 'text-amber-700 font-medium'
+                                    : badgeText === 'Blocked'
+                                      ? 'text-amber-800 font-medium'
+                                      : badgeText === 'Done'
+                                        ? 'text-[#176B68] font-medium'
+                                        : 'text-amber-700 font-medium'
                                 }
                               >
                                 · {badgeText}

@@ -32,18 +32,38 @@ export function ComplianceView() {
 
   const canSignOff = effectiveRole === 'Super Admin' || effectiveRole === 'Business Manager';
 
+  const isoOffset = (days: number) =>
+    new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+
   const [form, setForm] = useState({
     requirement: '',
     category: 'Food Safety',
-    applicableProduct: 'Adult Multivitamin Gummies',
-    sku: 'INH-MVG-060',
-    responsiblePerson: 'Business Manager',
+    applicableProduct: '',
+    sku: '',
+    responsiblePerson: profile?.fullName || 'Business Manager',
     supportingDoc: '',
-    reviewDate: new Date().toISOString().slice(0, 10),
-    expiryDate: '2027-12-31',
+    reviewDate: isoOffset(0),
+    expiryDate: isoOffset(365),
     status: 'Pending',
     approvalNotes: '',
   });
+
+  const openNewComplianceModal = () => {
+    const firstInv = records.inventory[0];
+    setForm({
+      requirement: '',
+      category: 'Food Safety',
+      applicableProduct: firstInv?.title || '',
+      sku: String((firstInv?.payload as { sku?: string } | undefined)?.sku || ''),
+      responsiblePerson: profile?.fullName || 'Business Manager',
+      supportingDoc: '',
+      reviewDate: isoOffset(0),
+      expiryDate: isoOffset(365),
+      status: 'Pending',
+      approvalNotes: '',
+    });
+    setModalOpen(true);
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -137,7 +157,7 @@ export function ComplianceView() {
         actions={
           <button
             type="button"
-            onClick={() => setModalOpen(true)}
+            onClick={openNewComplianceModal}
             className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#14263D] text-white rounded-md text-xs font-medium hover:bg-[#1e3757]"
           >
             <Plus className="w-3.5 h-3.5 text-[#C6A66B]" />
@@ -218,7 +238,7 @@ export function DocumentsView() {
     fileType: 'PDF',
     fileSizeKb: 120,
     linkedEntity: '',
-    expiryDate: '2027-12-31',
+    expiryDate: new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10),
     version: '1.0',
     notes: '',
     contentPreview: '',
