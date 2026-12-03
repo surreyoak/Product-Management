@@ -10,6 +10,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Clock,
   Download,
   ExternalLink,
   Eye,
@@ -53,12 +54,13 @@ import {
   ACCEPTED_FILE_INPUT_ATTR,
   createLinkAttachment,
   createRepositoryAttachment,
-  deleteTaskFileOnServer,
+  deleteTaskAttachmentStorage,
   downloadTaskAttachment,
-  fetchTaskFileBlobUrl,
+  fetchTaskAttachmentBlob,
   formatFileSize,
   guessAttachmentCategory,
   isPreviewableImage,
+  isTextPreviewable,
   readSmallImageDataUrl,
   uploadTaskFile,
 } from '../../lib/taskFileService';
@@ -167,6 +169,52 @@ function toIsoToday(offsetDays = 0): string {
   return `${y}-${m}-${day}`;
 }
 
+function parseHoursInput(raw: string | number | undefined): number {
+  const num = typeof raw === 'number' ? raw : parseFloat(String(raw ?? ''));
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num * 100) / 100;
+}
+
+function formatHoursSpent(hours?: number): string {
+  const safe = parseHoursInput(hours);
+  return `${Number(safe.toFixed(2))}h`;
+}
+
+function getSubtasksTimeSpent(checklist?: TaskChecklistItem[]): number {
+  if (!Array.isArray(checklist)) return 0;
+  const total = checklist.reduce(
+    (sum, item) => sum + parseHoursInput(item.timeSpentHours),
+    0
+  );
+  return Math.round(total * 100) / 100;
+}
+
+function recalculateTaskActualHours(
+  prevActualHours: number | undefined,
+  prevChecklist: TaskChecklistItem[],
+  nextChecklist: TaskChecklistItem[]
+): number {
+  const prevSubSum = getSubtasksTimeSpent(prevChecklist);
+  const nextSubSum = getSubtasksTimeSpent(nextChecklist);
+  const baselineHours = Math.max(0, parseHoursInput(prevActualHours) - prevSubSum);
+  return Math.max(0, Math.round((baselineHours + nextSubSum) * 100) / 100);
+}
+
+function sanitizeChecklistForSave(checklist?: TaskChecklistItem[]): TaskChecklistItem[] {
+  if (!Array.isArray(checklist)) return [];
+  return checklist.map((item) => {
+    const hours = parseHoursInput(item.timeSpentHours);
+    return {
+      ...(item.id ? { id: item.id } : {}),
+      label: item.label,
+      done: Boolean(item.done),
+      ...(item.assignee ? { assignee: item.assignee } : {}),
+      ...(item.dueDate ? { dueDate: item.dueDate } : {}),
+      ...(hours > 0 ? { timeSpentHours: hours } : {}),
+    };
+  });
+}
+
 interface TaskToastAlert {
   id: string;
   kind: 'status' | 'subtask' | 'assignment';
@@ -212,19 +260,30 @@ export function TeamTasksView() {
   const [newChecklistItem, setNewChecklistItem] = useState('');
   const [newChecklistAssignee, setNewChecklistAssignee] = useState('');
   const [newChecklistDueDate, setNewChecklistDueDate] = useState('');
+  const [newChecklistHours, setNewChecklistHours] = useState('');
+  const [estimatedHoursDraft, setEstimatedHoursDraft] = useState<string | null>(null);
+  const [actualHoursDraft, setActualHoursDraft] = useState<string | null>(null);
+  const [modalSubtaskHoursDrafts, setModalSubtaskHoursDrafts] = useState<Record<string, string>>({});
   const [newComment, setNewComment] = useState('');
 
   // Inline sub-task drawers on Kanban & Task List
   const [expandedSubtasks, setExpandedSubtasks] = useState<Record<string, boolean>>({});
   const [inlineSubtaskDrafts, setInlineSubtaskDrafts] = useState<Record<string, string>>({});
+  const [inlineSubtaskNewHours, setInlineSubtaskNewHours] = useState<Record<string, string>>({});
+  const [inlineSubtaskHoursDrafts, setInlineSubtaskHoursDrafts] = useState<Record<string, string>>({});
 
-  // File-handling service state
+  // File-handling service state (Firebase Storage bucket)
   const taskFileInputRef = useRef<HTMLInputElement>(null);
+  const boardFileInputRef = useRef<HTMLInputElement>(null);
+  const boardUploadTaskRef = useRef<WorkspaceRecord<TaskPayload> | null>(null);
   const [attachmentSourceTab, setAttachmentSourceTab] = useState<'upload' | 'repository' | 'link'>('upload');
   const [attachmentCategory, setAttachmentCategory] = useState<TaskAttachmentCategory>('Document');
   const [attachmentNote, setAttachmentNote] = useState('');
   const [syncToRepo, setSyncToRepo] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ fileName: string; percent: number } | null>(null);
+  const [expandedAttachments, setExpandedAttachments] = useState<Record<string, boolean>>({});
+  const [boardUploadingTaskId, setBoardUploadingTaskId] = useState<string | null>(null);
   const [fileDropActive, setFileDropActive] = useState(false);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [selectedRepoDocId, setSelectedRepoDocId] = useState('');
@@ -620,6 +679,10 @@ export function TeamTasksView() {
     setNewChecklistItem('');
     setNewChecklistAssignee('');
     setNewChecklistDueDate('');
+    setNewChecklistHours('');
+    setEstimatedHoursDraft(null);
+    setActualHoursDraft(null);
+    setModalSubtaskHoursDrafts({});
     setNewDependencyId('');
     setNewComment('');
     setCustomAssigneeMode(false);
@@ -667,6 +730,10 @@ export function TeamTasksView() {
     setNewChecklistItem('');
     setNewChecklistAssignee('');
     setNewChecklistDueDate('');
+    setNewChecklistHours('');
+    setEstimatedHoursDraft(null);
+    setActualHoursDraft(null);
+    setModalSubtaskHoursDrafts({});
     setNewDependencyId('');
     setNewComment('');
     setCustomAssigneeMode(Boolean(p.assignedTo) && !knownMember);
@@ -676,6 +743,8 @@ export function TeamTasksView() {
       startDate: p.startDate || normalizedDates.startDate,
       deadline: p.deadline || normalizedDates.deadline,
       priority: normalizePriority(p.priority),
+      estimatedHours: parseHoursInput(p.estimatedHours),
+      actualHours: parseHoursInput(p.actualHours),
       checklist: Array.isArray(p.checklist) ? p.checklist.map((c) => ({ ...c })) : [],
       comments: Array.isArray(p.comments) ? p.comments.map((c) => ({ ...c })) : [],
       attachments: Array.isArray(p.attachments) ? p.attachments.map((a) => ({ ...a })) : [],
@@ -729,8 +798,12 @@ export function TeamTasksView() {
     setTaskError(null);
     try {
       const { title, status, ...rawPayload } = taskForm;
+      const sanitizedChecklist = sanitizeChecklistForSave(rawPayload.checklist);
       const cleanPayload: TaskPayload = {
         ...rawPayload,
+        estimatedHours: parseHoursInput(rawPayload.estimatedHours),
+        actualHours: parseHoursInput(rawPayload.actualHours),
+        checklist: sanitizedChecklist,
         assignedTo: rawPayload.assignedTo.trim(),
         createdBy: editingTask
           ? rawPayload.createdBy || profile?.fullName || 'Team Member'
@@ -995,19 +1068,27 @@ export function TeamTasksView() {
   const handleAddChecklistItem = () => {
     const text = newChecklistItem.trim();
     if (!text) return;
+    const hours = parseHoursInput(newChecklistHours);
     const nextItem: TaskChecklistItem = {
       id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       label: text,
       done: false,
       ...(newChecklistAssignee ? { assignee: newChecklistAssignee } : {}),
       ...(newChecklistDueDate ? { dueDate: newChecklistDueDate } : {}),
+      ...(hours > 0 ? { timeSpentHours: hours } : {}),
     };
-    setTaskForm((prev) => ({
-      ...prev,
-      checklist: [...(prev.checklist || []), nextItem],
-    }));
+    setTaskForm((prev) => {
+      const prevChecklist = prev.checklist || [];
+      const nextChecklist = [...prevChecklist, nextItem];
+      return {
+        ...prev,
+        checklist: nextChecklist,
+        actualHours: recalculateTaskActualHours(prev.actualHours, prevChecklist, nextChecklist),
+      };
+    });
     setNewChecklistItem('');
     setNewChecklistDueDate('');
+    setNewChecklistHours('');
   };
 
   const handleMoveChecklistItem = (index: number, direction: -1 | 1) => {
@@ -1029,10 +1110,15 @@ export function TeamTasksView() {
   };
 
   const handleClearCompletedChecklist = () => {
-    setTaskForm((prev) => ({
-      ...prev,
-      checklist: (prev.checklist || []).filter((item) => !item.done),
-    }));
+    setTaskForm((prev) => {
+      const prevChecklist = prev.checklist || [];
+      const nextChecklist = prevChecklist.filter((item) => !item.done);
+      return {
+        ...prev,
+        checklist: nextChecklist,
+        actualHours: recalculateTaskActualHours(prev.actualHours, prevChecklist, nextChecklist),
+      };
+    });
   };
 
   const toggleExpandSubtasks = (taskId: string) => {
@@ -1046,8 +1132,8 @@ export function TeamTasksView() {
     setBoardError(null);
     try {
       const currentList = Array.isArray(task.payload?.checklist) ? task.payload.checklist : [];
-      const nextList = currentList.map((item, i) =>
-        i === index ? { ...item, done: !item.done } : item
+      const nextList = sanitizeChecklistForSave(
+        currentList.map((item, i) => (i === index ? { ...item, done: !item.done } : item))
       );
       const nextPayload: TaskPayload = {
         ...(task.payload as TaskPayload),
@@ -1061,9 +1147,48 @@ export function TeamTasksView() {
     }
   };
 
+  const handleUpdateBoardSubtaskTime = async (
+    task: WorkspaceRecord<TaskPayload>,
+    index: number,
+    rawHours: string | number
+  ) => {
+    const nextHours = parseHoursInput(rawHours);
+    const p = task.payload as TaskPayload;
+    const currentList = Array.isArray(p?.checklist) ? p.checklist : [];
+    if (index < 0 || index >= currentList.length) return;
+    const prevHours = parseHoursInput(currentList[index]?.timeSpentHours);
+    if (prevHours === nextHours) return;
+
+    setBoardError(null);
+    try {
+      const nextList = sanitizeChecklistForSave(
+        currentList.map((item, i) => {
+          if (i !== index) return item;
+          if (nextHours > 0) {
+            return { ...item, timeSpentHours: nextHours };
+          }
+          const { timeSpentHours: _omit, ...rest } = item;
+          return rest;
+        })
+      );
+      const nextActualHours = recalculateTaskActualHours(p.actualHours, currentList, nextList);
+      const nextPayload: TaskPayload = {
+        ...p,
+        checklist: nextList,
+        actualHours: nextActualHours,
+      };
+      await updateRecord('tasks', task.id, {
+        payload: nextPayload as unknown as Record<string, unknown>,
+      });
+    } catch (err) {
+      setBoardError(err instanceof Error ? err.message : 'Unable to save sub-task time spent.');
+    }
+  };
+
   const handleQuickAddBoardSubtask = async (task: WorkspaceRecord<TaskPayload>) => {
     const label = (inlineSubtaskDrafts[task.id] || '').trim();
     if (!label) return;
+    const hours = parseHoursInput(inlineSubtaskNewHours[task.id]);
     setBoardError(null);
     try {
       const p = task.payload as TaskPayload;
@@ -1072,12 +1197,17 @@ export function TeamTasksView() {
         id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         label,
         done: false,
+        ...(hours > 0 ? { timeSpentHours: hours } : {}),
       };
+      const nextList = sanitizeChecklistForSave([...currentList, nextItem]);
+      const nextActualHours = recalculateTaskActualHours(p.actualHours, currentList, nextList);
       const nextPayload: TaskPayload = {
         ...p,
-        checklist: [...currentList, nextItem],
+        checklist: nextList,
+        actualHours: nextActualHours,
       };
       setInlineSubtaskDrafts((prev) => ({ ...prev, [task.id]: '' }));
+      setInlineSubtaskNewHours((prev) => ({ ...prev, [task.id]: '' }));
       await updateRecord('tasks', task.id, {
         payload: nextPayload as unknown as Record<string, unknown>,
       });
@@ -1087,7 +1217,7 @@ export function TeamTasksView() {
         kind: 'subtask',
         type: 'Sub-task Added',
         title: `New Sub-task: ${task.title}`,
-        message: `Assigned to ${p.assignedTo} · ${actorName} added sub-task "${label}".`,
+        message: `Assigned to ${p.assignedTo} · ${actorName} added sub-task "${label}"${hours > 0 ? ` (${formatHoursSpent(hours)})` : ''}.`,
         department: p.department,
         assignee: p.assignedTo,
         taskId: task.id,
@@ -1127,6 +1257,78 @@ export function TeamTasksView() {
     }
   };
 
+  const toggleExpandAttachments = (taskId: string) => {
+    setExpandedAttachments((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
+  };
+
+  const handleBoardUploadFiles = async (
+    task: WorkspaceRecord<TaskPayload>,
+    fileList: FileList | File[]
+  ) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    setBoardError(null);
+    setBoardUploadingTaskId(task.id);
+    try {
+      const uploadedBy = profile?.fullName || profile?.email || 'Team Member';
+      const uploadedByUid = firebaseUser?.uid || profile?.uid;
+      const added: TaskAttachment[] = [];
+
+      for (const file of files) {
+        setUploadProgress({ fileName: file.name, percent: 0 });
+        const att = await uploadTaskFile({
+          file,
+          taskId: task.id,
+          category: guessAttachmentCategory(file.name),
+          uploadedBy,
+          uploadedByUid,
+          getIdToken,
+          onProgress: (percent) => setUploadProgress({ fileName: file.name, percent }),
+        });
+        added.push(att);
+      }
+
+      const p = task.payload as TaskPayload;
+      const currentAttachments = Array.isArray(p.attachments) ? p.attachments : [];
+      const nextPayload: TaskPayload = {
+        ...p,
+        attachments: [...currentAttachments, ...added],
+      };
+      await updateRecord('tasks', task.id, {
+        payload: nextPayload as unknown as Record<string, unknown>,
+      });
+      setExpandedAttachments((prev) => ({ ...prev, [task.id]: true }));
+    } catch (err) {
+      setBoardError(err instanceof Error ? err.message : 'Could not attach file to task.');
+    } finally {
+      setBoardUploadingTaskId(null);
+      setUploadProgress(null);
+    }
+  };
+
+  const handleBoardRemoveAttachment = async (
+    task: WorkspaceRecord<TaskPayload>,
+    att: TaskAttachment
+  ) => {
+    setBoardError(null);
+    try {
+      const p = task.payload as TaskPayload;
+      const currentAttachments = Array.isArray(p.attachments) ? p.attachments : [];
+      const nextPayload: TaskPayload = {
+        ...p,
+        attachments: currentAttachments.filter((item) => item.id !== att.id),
+      };
+      await updateRecord('tasks', task.id, {
+        payload: nextPayload as unknown as Record<string, unknown>,
+      });
+      if (att.sourceType === 'upload') {
+        await deleteTaskAttachmentStorage({ attachment: att, getIdToken });
+      }
+    } catch (err) {
+      setBoardError(err instanceof Error ? err.message : 'Could not remove task attachment.');
+    }
+  };
+
   const handleUploadTaskFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
@@ -1140,6 +1342,7 @@ export function TeamTasksView() {
       for (const file of files) {
         const chosenCategory =
           files.length > 1 ? guessAttachmentCategory(file.name) : attachmentCategory;
+        setUploadProgress({ fileName: file.name, percent: 0 });
         const att = await uploadTaskFile({
           file,
           taskId: editingTask?.id,
@@ -1148,6 +1351,7 @@ export function TeamTasksView() {
           uploadedBy,
           uploadedByUid,
           getIdToken,
+          onProgress: (percent) => setUploadProgress({ fileName: file.name, percent }),
         });
         added.push(att);
 
@@ -1191,6 +1395,7 @@ export function TeamTasksView() {
       setAttachmentError(err instanceof Error ? err.message : 'Unable to attach file(s).');
     } finally {
       setUploadingFiles(false);
+      setUploadProgress(null);
     }
   };
 
@@ -1245,8 +1450,8 @@ export function TeamTasksView() {
     try {
       const nextAttachments = (taskForm.attachments || []).filter((item) => item.id !== att.id);
       await persistTaskAttachments(nextAttachments);
-      if (att.sourceType === 'upload' && att.fileId) {
-        await deleteTaskFileOnServer({ fileId: att.fileId, getIdToken });
+      if (att.sourceType === 'upload') {
+        await deleteTaskAttachmentStorage({ attachment: att, getIdToken });
       }
     } catch (err) {
       setAttachmentError(err instanceof Error ? err.message : 'Could not remove attachment.');
@@ -1286,13 +1491,32 @@ export function TeamTasksView() {
       return;
     }
 
-    if (att.sourceType === 'upload' && att.fileId && isPreviewableImage(att.mimeType, att.name)) {
+    if (att.sourceType === 'upload' && isPreviewableImage(att.mimeType, att.name)) {
+      if (att.downloadUrl) {
+        setPreviewData({ attachment: att, blobUrl: att.downloadUrl });
+        return;
+      }
       setPreviewLoading(true);
       try {
-        const { blobUrl } = await fetchTaskFileBlobUrl({ fileId: att.fileId, getIdToken });
+        const { blobUrl } = await fetchTaskAttachmentBlob({ attachment: att, getIdToken });
         setPreviewData({ attachment: att, blobUrl });
       } catch (err) {
         setAttachmentError(err instanceof Error ? err.message : 'Could not load preview.');
+      } finally {
+        setPreviewLoading(false);
+      }
+      return;
+    }
+
+    if (att.sourceType === 'upload' && isTextPreviewable(att.mimeType, att.name)) {
+      setPreviewLoading(true);
+      try {
+        const { blob, blobUrl } = await fetchTaskAttachmentBlob({ attachment: att, getIdToken });
+        const textContent = (await blob.text()).slice(0, 16000);
+        URL.revokeObjectURL(blobUrl);
+        setPreviewData({ attachment: att, textContent });
+      } catch (err) {
+        setAttachmentError(err instanceof Error ? err.message : 'Could not load file preview.');
       } finally {
         setPreviewLoading(false);
       }
@@ -1896,15 +2120,30 @@ export function TeamTasksView() {
                                   <ChevronRight className="w-2.5 h-2.5" />
                                 )}
                               </button>
-                              {Array.isArray(p.attachments) && p.attachments.length > 0 && (
-                                <span
-                                  className="inline-flex items-center gap-1 font-mono text-slate-500 tabular-nums"
-                                  title={`${p.attachments.length} attached file(s)`}
-                                >
-                                  <Paperclip className="w-3 h-3 text-[#176B68]" />
-                                  {p.attachments.length}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleExpandAttachments(t.id);
+                                }}
+                                title={
+                                  expandedAttachments[t.id]
+                                    ? 'Hide attached files'
+                                    : 'View or attach supporting files and images'
+                                }
+                                className={`inline-flex items-center gap-1 font-mono tabular-nums px-1.5 py-0.5 rounded border transition-colors ${
+                                  expandedAttachments[t.id]
+                                    ? 'bg-[#F5F1E8] border-[#C6A66B]/60 text-[#14263D]'
+                                    : 'border-transparent text-slate-500 hover:bg-[#F7F8FA] hover:text-[#14263D]'
+                                }`}
+                              >
+                                <Paperclip className="w-3 h-3 text-[#176B68]" />
+                                <span>
+                                  {Array.isArray(p.attachments) && p.attachments.length > 0
+                                    ? p.attachments.length
+                                    : '+ File'}
                                 </span>
-                              )}
+                              </button>
                               {getTaskDependencies(t).length > 0 && (
                                 <span
                                   className="inline-flex items-center gap-1 font-mono text-slate-500 tabular-nums"
@@ -1914,6 +2153,26 @@ export function TeamTasksView() {
                                   {getTaskDependencies(t).length}
                                 </span>
                               )}
+                              {(() => {
+                                const loggedHours = Math.max(
+                                  parseHoursInput(p.actualHours),
+                                  getSubtasksTimeSpent(checklist)
+                                );
+                                if (loggedHours <= 0) return null;
+                                return (
+                                  <span
+                                    className="inline-flex items-center gap-1 font-mono text-slate-500 tabular-nums"
+                                    title={`Time spent: ${formatHoursSpent(loggedHours)}${
+                                      parseHoursInput(p.estimatedHours) > 0
+                                        ? ` of ${formatHoursSpent(p.estimatedHours)} estimated`
+                                        : ''
+                                    }`}
+                                  >
+                                    <Clock className="w-3 h-3 text-[#176B68]" />
+                                    {formatHoursSpent(loggedHours)}
+                                  </span>
+                                );
+                              })()}
                             </div>
                             <span className="font-mono text-slate-500 tabular-nums flex items-center gap-1 shrink-0">
                               <Calendar className="w-3 h-3" />
@@ -1931,41 +2190,85 @@ export function TeamTasksView() {
                                   No sub-tasks yet. Break this task into steps below.
                                 </div>
                               ) : (
-                                <div className="space-y-1 max-h-36 overflow-y-auto pr-0.5">
-                                  {checklist.map((item, idx) => (
-                                    <label
-                                      key={item.id || `${t.id}-sub-${idx}`}
-                                      className="flex items-start gap-1.5 text-[11px] cursor-pointer py-0.5 hover:bg-[#F7F8FA] rounded px-1"
-                                    >
-                                      <input
-                                        type="checkbox"
-                                        checked={Boolean(item.done)}
-                                        onChange={() => void handleToggleBoardSubtask(t, idx)}
-                                        className="accent-[#176B68] mt-0.5 shrink-0"
-                                      />
-                                      <div className="min-w-0 flex-1">
-                                        <span
-                                          className={
-                                            item.done
-                                              ? 'line-through text-slate-400'
-                                              : 'text-[#14263D]'
-                                          }
-                                        >
-                                          {item.label}
-                                        </span>
-                                        {(item.assignee || item.dueDate) && (
-                                          <div className="text-[10px] text-slate-400 font-mono">
-                                            {[
-                                              item.assignee,
-                                              item.dueDate ? formatUKDate(item.dueDate) : '',
-                                            ]
-                                              .filter(Boolean)
-                                              .join(' · ')}
+                                <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                                  {checklist.map((item, idx) => {
+                                    const draftKey = `${t.id}:${idx}`;
+                                    const draftVal =
+                                      inlineSubtaskHoursDrafts[draftKey] !== undefined
+                                        ? inlineSubtaskHoursDrafts[draftKey]
+                                        : parseHoursInput(item.timeSpentHours) > 0
+                                          ? String(parseHoursInput(item.timeSpentHours))
+                                          : '';
+                                    return (
+                                      <div
+                                        key={item.id || `${t.id}-sub-${idx}`}
+                                        className="flex items-start justify-between gap-2 text-[11px] py-0.5 hover:bg-[#F7F8FA] rounded px-1"
+                                      >
+                                        <label className="flex items-start gap-1.5 cursor-pointer min-w-0 flex-1">
+                                          <input
+                                            type="checkbox"
+                                            checked={Boolean(item.done)}
+                                            onChange={() => void handleToggleBoardSubtask(t, idx)}
+                                            className="accent-[#176B68] mt-0.5 shrink-0"
+                                          />
+                                          <div className="min-w-0 flex-1">
+                                            <span
+                                              className={
+                                                item.done
+                                                  ? 'line-through text-slate-400'
+                                                  : 'text-[#14263D]'
+                                              }
+                                            >
+                                              {item.label}
+                                            </span>
+                                            {(item.assignee || item.dueDate) && (
+                                              <div className="text-[10px] text-slate-400 font-mono">
+                                                {[
+                                                  item.assignee,
+                                                  item.dueDate ? formatUKDate(item.dueDate) : '',
+                                                ]
+                                                  .filter(Boolean)
+                                                  .join(' · ')}
+                                              </div>
+                                            )}
                                           </div>
-                                        )}
+                                        </label>
+                                        <div className="flex items-center gap-0.5 shrink-0">
+                                          <input
+                                            type="number"
+                                            min={0}
+                                            step={0.25}
+                                            aria-label={`Time spent in hours for ${item.label}`}
+                                            value={draftVal}
+                                            placeholder="0"
+                                            onChange={(e) =>
+                                              setInlineSubtaskHoursDrafts((prev) => ({
+                                                ...prev,
+                                                [draftKey]: e.target.value,
+                                              }))
+                                            }
+                                            onBlur={(e) => {
+                                              const val = e.target.value;
+                                              setInlineSubtaskHoursDrafts((prev) => {
+                                                const next = { ...prev };
+                                                delete next[draftKey];
+                                                return next;
+                                              });
+                                              void handleUpdateBoardSubtaskTime(t, idx, val);
+                                            }}
+                                            onKeyDown={(e) => {
+                                              if (e.key === 'Enter') {
+                                                e.preventDefault();
+                                                (e.currentTarget as HTMLInputElement).blur();
+                                              }
+                                            }}
+                                            className="w-12 px-1 py-0.5 text-[10px] font-mono tabular-nums text-right border border-[#E5E8EE] rounded bg-white text-[#14263D] focus:outline-none focus:border-[#14263D]"
+                                          />
+                                          <span className="text-[10px] font-mono text-slate-400">h</span>
+                                        </div>
                                       </div>
-                                    </label>
-                                  ))}
+                                    );
+                                  })}
                                 </div>
                               )}
 
@@ -1987,6 +2290,27 @@ export function TeamTasksView() {
                                   placeholder="Add sub-task step..."
                                   className="flex-1 min-w-0 px-2 py-1 text-[11px] border border-[#E5E8EE] rounded bg-[#F7F8FA] focus:bg-white focus:outline-none focus:border-[#14263D]"
                                 />
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={0.25}
+                                  aria-label={`New sub-task hours for ${t.title}`}
+                                  value={inlineSubtaskNewHours[t.id] || ''}
+                                  onChange={(e) =>
+                                    setInlineSubtaskNewHours((prev) => ({
+                                      ...prev,
+                                      [t.id]: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void handleQuickAddBoardSubtask(t);
+                                    }
+                                  }}
+                                  placeholder="0h"
+                                  className="w-12 px-1.5 py-1 text-[11px] font-mono tabular-nums text-right border border-[#E5E8EE] rounded bg-[#F7F8FA] focus:bg-white focus:outline-none focus:border-[#14263D]"
+                                />
                                 <button
                                   type="button"
                                   onClick={() => void handleQuickAddBoardSubtask(t)}
@@ -1995,6 +2319,115 @@ export function TeamTasksView() {
                                   Add
                                 </button>
                               </div>
+                            </div>
+                          )}
+
+                          {expandedAttachments[t.id] && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              onDragOver={(e) => e.preventDefault()}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                if (e.dataTransfer.files?.length) {
+                                  void handleBoardUploadFiles(t, e.dataTransfer.files);
+                                }
+                              }}
+                              className="mt-2.5 pt-2.5 border-t border-[#E5E8EE] space-y-2"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="font-semibold text-[#14263D]">
+                                  Files &amp; Images ({Array.isArray(p.attachments) ? p.attachments.length : 0})
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={boardUploadingTaskId === t.id}
+                                  onClick={() => {
+                                    boardUploadTaskRef.current = t;
+                                    boardFileInputRef.current?.click();
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[#176B68] font-medium hover:underline disabled:opacity-50"
+                                >
+                                  <Upload className="w-3 h-3" />
+                                  <span>
+                                    {boardUploadingTaskId === t.id && uploadProgress
+                                      ? `${uploadProgress.percent}%`
+                                      : 'Attach File'}
+                                  </span>
+                                </button>
+                              </div>
+
+                              {boardUploadingTaskId === t.id && uploadProgress && (
+                                <div className="space-y-1">
+                                  <div className="flex justify-between text-[10px] font-mono text-slate-500 tabular-nums">
+                                    <span className="truncate">{uploadProgress.fileName}</span>
+                                    <span>{uploadProgress.percent}%</span>
+                                  </div>
+                                  <div className="h-1 w-full bg-[#E5E8EE] rounded-full overflow-hidden">
+                                    <div
+                                      className="h-full bg-[#176B68] transition-all"
+                                      style={{ width: `${uploadProgress.percent}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              )}
+
+                              {!Array.isArray(p.attachments) || p.attachments.length === 0 ? (
+                                <div className="text-[11px] text-slate-400">
+                                  Drop files or images here to upload to Firebase Storage.
+                                </div>
+                              ) : (
+                                <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                                  {p.attachments.map((att) => {
+                                    const isImg = isPreviewableImage(att.mimeType, att.name);
+                                    return (
+                                      <div
+                                        key={att.id}
+                                        className="flex items-center justify-between gap-2 bg-[#F7F8FA] border border-[#E5E8EE] rounded px-2 py-1 text-[11px]"
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() => void handlePreviewAttachment(att)}
+                                          className="flex items-center gap-1.5 min-w-0 flex-1 text-left"
+                                          title="Preview or download"
+                                        >
+                                          {isImg && att.downloadUrl ? (
+                                            <img
+                                              src={att.downloadUrl}
+                                              alt={att.name}
+                                              className="w-6 h-6 rounded object-cover border border-[#E5E8EE] shrink-0"
+                                            />
+                                          ) : isImg ? (
+                                            <ImageIcon className="w-3.5 h-3.5 text-[#176B68] shrink-0" />
+                                          ) : (
+                                            <FileText className="w-3.5 h-3.5 text-[#176B68] shrink-0" />
+                                          )}
+                                          <span className="truncate text-[#14263D] font-medium">
+                                            {att.name}
+                                          </span>
+                                        </button>
+                                        <div className="flex items-center gap-1 shrink-0">
+                                          <button
+                                            type="button"
+                                            onClick={() => void handleDownloadAttachment(att)}
+                                            aria-label={`Download ${att.name}`}
+                                            className="p-0.5 text-slate-500 hover:text-[#14263D]"
+                                          >
+                                            <Download className="w-3 h-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => void handleBoardRemoveAttachment(t, att)}
+                                            aria-label={`Remove ${att.name}`}
+                                            className="p-0.5 text-slate-400 hover:text-rose-700"
+                                          >
+                                            <Trash2 className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
@@ -2087,15 +2520,22 @@ export function TeamTasksView() {
                                     : 'Add sub-tasks'}
                                 </span>
                               </button>
-                              {attachCount > 0 && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="inline-flex items-center gap-1 text-[#176B68]">
-                                    <Paperclip className="w-3 h-3" />
-                                    {attachCount} {attachCount === 1 ? 'file' : 'files'}
-                                  </span>
-                                </>
-                              )}
+                              <span aria-hidden="true">·</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleExpandAttachments(t.id);
+                                }}
+                                className="inline-flex items-center gap-1 text-[#176B68] hover:underline"
+                              >
+                                <Paperclip className="w-3 h-3" />
+                                <span>
+                                  {attachCount > 0
+                                    ? `${attachCount} ${attachCount === 1 ? 'file' : 'files'}`
+                                    : 'Attach file'}
+                                </span>
+                              </button>
                               {getTaskDependencies(t).length > 0 && (
                                 <>
                                   <span aria-hidden="true">·</span>
@@ -2106,6 +2546,26 @@ export function TeamTasksView() {
                                   </span>
                                 </>
                               )}
+                              {(() => {
+                                const loggedHours = Math.max(
+                                  parseHoursInput(p.actualHours),
+                                  getSubtasksTimeSpent(checklist)
+                                );
+                                const estHours = parseHoursInput(p.estimatedHours);
+                                if (loggedHours <= 0 && estHours <= 0) return null;
+                                return (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="inline-flex items-center gap-1 text-[#14263D]">
+                                      <Clock className="w-3 h-3 text-[#176B68]" />
+                                      {loggedHours > 0
+                                        ? `${formatHoursSpent(loggedHours)} spent`
+                                        : '0h spent'}
+                                      {estHours > 0 ? ` / ${formatHoursSpent(estHours)} est.` : ''}
+                                    </span>
+                                  </>
+                                );
+                              })()}
                             </div>
                           </td>
                           <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
@@ -2154,16 +2614,25 @@ export function TeamTasksView() {
                           <tr className="bg-[#F7F8FA]/80">
                             <td colSpan={7} className="px-6 py-3">
                               <div className="max-w-3xl space-y-2 text-xs">
-                                <div className="flex items-center justify-between">
-                                  <span className="font-semibold text-[#14263D]">
-                                    Sub-tasks Breakdown ({doneCheck}/{subtaskCount} done)
-                                  </span>
-                                  {subtaskCount > 0 && (
-                                    <span className="font-mono text-slate-500 tabular-nums">
-                                      {Math.round((doneCheck / subtaskCount) * 100)}%
-                                    </span>
-                                  )}
-                                </div>
+                                {(() => {
+                                  const subtasksHours = getSubtasksTimeSpent(checklist);
+                                  return (
+                                    <div className="flex items-center justify-between">
+                                      <span className="font-semibold text-[#14263D]">
+                                        Sub-tasks Breakdown ({doneCheck}/{subtaskCount} done
+                                        {subtasksHours > 0
+                                          ? ` · ${formatHoursSpent(subtasksHours)} spent`
+                                          : ''}
+                                        )
+                                      </span>
+                                      {subtaskCount > 0 && (
+                                        <span className="font-mono text-slate-500 tabular-nums">
+                                          {Math.round((doneCheck / subtaskCount) * 100)}%
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
                                 {subtaskCount > 0 && (
                                   <div className="h-1.5 w-full bg-[#E5E8EE] rounded-full overflow-hidden">
                                     <div
@@ -2175,40 +2644,85 @@ export function TeamTasksView() {
                                   </div>
                                 )}
                                 <div className="space-y-1">
-                                  {checklist.map((item, idx) => (
-                                    <label
-                                      key={item.id || `${t.id}-list-sub-${idx}`}
-                                      className="flex items-center justify-between gap-3 bg-white border border-[#E5E8EE] rounded px-3 py-1.5 cursor-pointer"
-                                    >
-                                      <span className="flex items-center gap-2 min-w-0">
-                                        <input
-                                          type="checkbox"
-                                          checked={Boolean(item.done)}
-                                          onChange={() => void handleToggleBoardSubtask(t, idx)}
-                                          className="accent-[#176B68]"
-                                        />
-                                        <span
-                                          className={
-                                            item.done
-                                              ? 'line-through text-slate-400'
-                                              : 'text-[#14263D]'
-                                          }
-                                        >
-                                          {item.label}
-                                        </span>
-                                      </span>
-                                      {(item.assignee || item.dueDate) && (
-                                        <span className="text-[11px] font-mono text-slate-400 shrink-0">
-                                          {[
-                                            item.assignee,
-                                            item.dueDate ? formatUKDate(item.dueDate) : '',
-                                          ]
-                                            .filter(Boolean)
-                                            .join(' · ')}
-                                        </span>
-                                      )}
-                                    </label>
-                                  ))}
+                                  {checklist.map((item, idx) => {
+                                    const draftKey = `${t.id}:${idx}`;
+                                    const draftVal =
+                                      inlineSubtaskHoursDrafts[draftKey] !== undefined
+                                        ? inlineSubtaskHoursDrafts[draftKey]
+                                        : parseHoursInput(item.timeSpentHours) > 0
+                                          ? String(parseHoursInput(item.timeSpentHours))
+                                          : '';
+                                    return (
+                                      <div
+                                        key={item.id || `${t.id}-list-sub-${idx}`}
+                                        className="flex items-center justify-between gap-3 bg-white border border-[#E5E8EE] rounded px-3 py-1.5"
+                                      >
+                                        <label className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
+                                          <input
+                                            type="checkbox"
+                                            checked={Boolean(item.done)}
+                                            onChange={() => void handleToggleBoardSubtask(t, idx)}
+                                            className="accent-[#176B68]"
+                                          />
+                                          <span
+                                            className={
+                                              item.done
+                                                ? 'line-through text-slate-400'
+                                                : 'text-[#14263D]'
+                                            }
+                                          >
+                                            {item.label}
+                                          </span>
+                                        </label>
+                                        <div className="flex items-center gap-3 shrink-0">
+                                          {(item.assignee || item.dueDate) && (
+                                            <span className="text-[11px] font-mono text-slate-400">
+                                              {[
+                                                item.assignee,
+                                                item.dueDate ? formatUKDate(item.dueDate) : '',
+                                              ]
+                                                .filter(Boolean)
+                                                .join(' · ')}
+                                            </span>
+                                          )}
+                                          <div className="flex items-center gap-1">
+                                            <Clock className="w-3 h-3 text-slate-400" />
+                                            <input
+                                              type="number"
+                                              min={0}
+                                              step={0.25}
+                                              aria-label={`Time spent in hours for ${item.label}`}
+                                              value={draftVal}
+                                              placeholder="0"
+                                              onChange={(e) =>
+                                                setInlineSubtaskHoursDrafts((prev) => ({
+                                                  ...prev,
+                                                  [draftKey]: e.target.value,
+                                                }))
+                                              }
+                                              onBlur={(e) => {
+                                                const val = e.target.value;
+                                                setInlineSubtaskHoursDrafts((prev) => {
+                                                  const next = { ...prev };
+                                                  delete next[draftKey];
+                                                  return next;
+                                                });
+                                                void handleUpdateBoardSubtaskTime(t, idx, val);
+                                              }}
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                  e.preventDefault();
+                                                  (e.currentTarget as HTMLInputElement).blur();
+                                                }
+                                              }}
+                                              className="w-14 px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-right border border-[#E5E8EE] rounded bg-[#F7F8FA] focus:bg-white focus:outline-none focus:border-[#14263D]"
+                                            />
+                                            <span className="text-[11px] font-mono text-slate-400">hrs</span>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                                 <div className="flex gap-2 pt-1">
                                   <input
@@ -2228,6 +2742,27 @@ export function TeamTasksView() {
                                     placeholder="Add a manageable checklist step..."
                                     className="flex-1 px-2.5 py-1.5 text-xs border border-[#E5E8EE] rounded bg-white"
                                   />
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step={0.25}
+                                    aria-label={`New sub-task hours for ${t.title}`}
+                                    value={inlineSubtaskNewHours[t.id] || ''}
+                                    onChange={(e) =>
+                                      setInlineSubtaskNewHours((prev) => ({
+                                        ...prev,
+                                        [t.id]: e.target.value,
+                                      }))
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        void handleQuickAddBoardSubtask(t);
+                                      }
+                                    }}
+                                    placeholder="0h"
+                                    className="w-16 px-2 py-1.5 text-xs font-mono tabular-nums text-right border border-[#E5E8EE] rounded bg-white"
+                                  />
                                   <button
                                     type="button"
                                     onClick={() => void handleQuickAddBoardSubtask(t)}
@@ -2236,6 +2771,122 @@ export function TeamTasksView() {
                                     Add Step
                                   </button>
                                 </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                        {expandedAttachments[t.id] && (
+                          <tr
+                            className="bg-[#F7F8FA]/80"
+                            onDragOver={(e) => e.preventDefault()}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              if (e.dataTransfer.files?.length) {
+                                void handleBoardUploadFiles(t, e.dataTransfer.files);
+                              }
+                            }}
+                          >
+                            <td colSpan={7} className="px-6 py-3">
+                              <div className="max-w-3xl space-y-2 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-semibold text-[#14263D]">
+                                    Supporting Files &amp; Images ({attachCount})
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={boardUploadingTaskId === t.id}
+                                    onClick={() => {
+                                      boardUploadTaskRef.current = t;
+                                      boardFileInputRef.current?.click();
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#14263D] text-white rounded text-[11px] font-medium hover:bg-[#1e3757] disabled:opacity-50"
+                                  >
+                                    <Upload className="w-3 h-3 text-[#C6A66B]" />
+                                    <span>
+                                      {boardUploadingTaskId === t.id && uploadProgress
+                                        ? `Uploading ${uploadProgress.percent}%`
+                                        : 'Attach File / Image'}
+                                    </span>
+                                  </button>
+                                </div>
+
+                                {boardUploadingTaskId === t.id && uploadProgress && (
+                                  <div className="space-y-1">
+                                    <div className="flex justify-between text-[11px] font-mono text-slate-500 tabular-nums">
+                                      <span className="truncate">{uploadProgress.fileName}</span>
+                                      <span>{uploadProgress.percent}%</span>
+                                    </div>
+                                    <div className="h-1.5 w-full bg-[#E5E8EE] rounded-full overflow-hidden">
+                                      <div
+                                        className="h-full bg-[#176B68] transition-all"
+                                        style={{ width: `${uploadProgress.percent}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+
+                                {attachCount === 0 ? (
+                                  <div className="text-slate-500 bg-white border border-dashed border-[#E5E8EE] rounded px-3 py-2.5">
+                                    No supporting files yet. Drop documents or images here, or click &ldquo;Attach File / Image&rdquo; to upload to Firebase Storage.
+                                  </div>
+                                ) : (
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    {(p.attachments || []).map((att) => {
+                                      const isImg = isPreviewableImage(att.mimeType, att.name);
+                                      return (
+                                        <div
+                                          key={att.id}
+                                          className="flex items-center justify-between gap-2 bg-white border border-[#E5E8EE] rounded px-3 py-2"
+                                        >
+                                          <button
+                                            type="button"
+                                            onClick={() => void handlePreviewAttachment(att)}
+                                            className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                                          >
+                                            {isImg && att.downloadUrl ? (
+                                              <img
+                                                src={att.downloadUrl}
+                                                alt={att.name}
+                                                className="w-8 h-8 rounded object-cover border border-[#E5E8EE] shrink-0"
+                                              />
+                                            ) : isImg ? (
+                                              <ImageIcon className="w-4 h-4 text-[#176B68] shrink-0" />
+                                            ) : (
+                                              <FileText className="w-4 h-4 text-[#176B68] shrink-0" />
+                                            )}
+                                            <div className="min-w-0">
+                                              <div className="font-medium text-[#14263D] truncate">
+                                                {att.name}
+                                              </div>
+                                              <div className="text-[11px] font-mono text-slate-400 tabular-nums">
+                                                {att.category}
+                                                {att.sizeBytes > 0 ? ` · ${formatFileSize(att.sizeBytes)}` : ''}
+                                              </div>
+                                            </div>
+                                          </button>
+                                          <div className="flex items-center gap-1 shrink-0">
+                                            <button
+                                              type="button"
+                                              onClick={() => void handleDownloadAttachment(att)}
+                                              aria-label={`Download ${att.name}`}
+                                              className="p-1 text-slate-500 hover:text-[#14263D]"
+                                            >
+                                              <Download className="w-3.5 h-3.5" />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => void handleBoardRemoveAttachment(t, att)}
+                                              aria-label={`Remove ${att.name}`}
+                                              className="p-1 text-slate-400 hover:text-rose-700"
+                                            >
+                                              <Trash2 className="w-3.5 h-3.5" />
+                                            </button>
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </div>
                             </td>
                           </tr>
@@ -2249,6 +2900,21 @@ export function TeamTasksView() {
           </div>
         </div>
       )}
+
+      <input
+        ref={boardFileInputRef}
+        type="file"
+        multiple
+        accept={ACCEPTED_FILE_INPUT_ATTR}
+        onChange={(e) => {
+          const targetTask = boardUploadTaskRef.current;
+          if (targetTask && e.target.files?.length) {
+            void handleBoardUploadFiles(targetTask, e.target.files);
+          }
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
 
       {viewMode === 'gantt' && (
         <TaskGanttTimeline
@@ -2579,9 +3245,39 @@ export function TeamTasksView() {
                 type="number"
                 min={0}
                 step={0.5}
-                value={taskForm.estimatedHours}
-                onChange={(e) => setTaskForm({ ...taskForm, estimatedHours: Number(e.target.value) })}
-                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono"
+                value={estimatedHoursDraft !== null ? estimatedHoursDraft : taskForm.estimatedHours}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setEstimatedHoursDraft(val);
+                  setTaskForm({ ...taskForm, estimatedHours: parseHoursInput(val) });
+                }}
+                onBlur={() => setEstimatedHoursDraft(null)}
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono tabular-nums"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-slate-700">Time Spent (hrs)</label>
+                {getSubtasksTimeSpent(taskForm.checklist) > 0 && (
+                  <span className="text-[11px] font-mono text-[#176B68] tabular-nums">
+                    {formatHoursSpent(getSubtasksTimeSpent(taskForm.checklist))} in sub-tasks
+                  </span>
+                )}
+              </div>
+              <input
+                type="number"
+                min={0}
+                step={0.25}
+                aria-label="Time Spent (hrs)"
+                value={actualHoursDraft !== null ? actualHoursDraft : taskForm.actualHours}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setActualHoursDraft(val);
+                  setTaskForm({ ...taskForm, actualHours: parseHoursInput(val) });
+                }}
+                onBlur={() => setActualHoursDraft(null)}
+                className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono tabular-nums"
               />
             </div>
 
@@ -2753,6 +3449,7 @@ export function TeamTasksView() {
               const list = taskForm.checklist || [];
               const doneCount = list.filter((c) => c.done).length;
               const pct = list.length > 0 ? Math.round((doneCount / list.length) * 100) : 0;
+              const subtasksHours = getSubtasksTimeSpent(list);
               return (
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2762,6 +3459,7 @@ export function TeamTasksView() {
                       {list.length > 0 && (
                         <span className="font-mono text-slate-500 tabular-nums font-normal">
                           {doneCount}/{list.length} ({pct}%)
+                          {subtasksHours > 0 ? ` · ${formatHoursSpent(subtasksHours)} spent` : ''}
                         </span>
                       )}
                     </div>
@@ -2808,7 +3506,7 @@ export function TeamTasksView() {
                           key={item.id || `modal-sub-${idx}`}
                           className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 bg-[#F7F8FA] border border-[#E5E8EE] px-2.5 py-1.5 rounded text-xs"
                         >
-                          <div className="flex items-center gap-2 flex-1 min-w-[180px]">
+                          <div className="flex items-center gap-2 flex-1 min-w-[160px]">
                             <input
                               type="checkbox"
                               checked={item.done}
@@ -2837,6 +3535,61 @@ export function TeamTasksView() {
                           </div>
 
                           <div className="flex items-center gap-1.5 shrink-0">
+                            <div className="flex items-center gap-1 bg-white border border-[#E5E8EE] rounded px-1.5 py-0.5">
+                              <Clock className="w-3 h-3 text-slate-400 shrink-0" />
+                              <input
+                                type="number"
+                                min={0}
+                                step={0.25}
+                                aria-label={`Sub-task ${idx + 1} time spent (hrs)`}
+                                placeholder="0"
+                                value={(() => {
+                                  const draftKey = item.id || `idx-${idx}`;
+                                  if (modalSubtaskHoursDrafts[draftKey] !== undefined) {
+                                    return modalSubtaskHoursDrafts[draftKey];
+                                  }
+                                  return parseHoursInput(item.timeSpentHours) > 0
+                                    ? String(parseHoursInput(item.timeSpentHours))
+                                    : '';
+                                })()}
+                                onChange={(e) => {
+                                  const draftKey = item.id || `idx-${idx}`;
+                                  const rawVal = e.target.value;
+                                  setModalSubtaskHoursDrafts((prev) => ({
+                                    ...prev,
+                                    [draftKey]: rawVal,
+                                  }));
+                                  const nextHours = parseHoursInput(rawVal);
+                                  const next = list.map((c, i) => {
+                                    if (i !== idx) return c;
+                                    if (nextHours > 0) {
+                                      return { ...c, timeSpentHours: nextHours };
+                                    }
+                                    const { timeSpentHours: _omit, ...rest } = c;
+                                    return rest;
+                                  });
+                                  setTaskForm((prev) => ({
+                                    ...prev,
+                                    checklist: next,
+                                    actualHours: recalculateTaskActualHours(
+                                      prev.actualHours,
+                                      list,
+                                      next
+                                    ),
+                                  }));
+                                }}
+                                onBlur={() => {
+                                  const draftKey = item.id || `idx-${idx}`;
+                                  setModalSubtaskHoursDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[draftKey];
+                                    return next;
+                                  });
+                                }}
+                                className="w-12 text-[11px] font-mono tabular-nums text-right text-[#14263D] focus:outline-none"
+                              />
+                              <span className="text-[10px] font-mono text-slate-400">h</span>
+                            </div>
                             <select
                               aria-label={`Sub-task ${idx + 1} owner`}
                               value={item.assignee || ''}
@@ -2891,12 +3644,18 @@ export function TeamTasksView() {
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                setTaskForm({
-                                  ...taskForm,
-                                  checklist: list.filter((_, i) => i !== idx),
-                                })
-                              }
+                              onClick={() => {
+                                const next = list.filter((_, i) => i !== idx);
+                                setTaskForm((prev) => ({
+                                  ...prev,
+                                  checklist: next,
+                                  actualHours: recalculateTaskActualHours(
+                                    prev.actualHours,
+                                    list,
+                                    next
+                                  ),
+                                }));
+                              }}
                               className="p-0.5 text-slate-400 hover:text-rose-700"
                               aria-label="Remove checklist item"
                             >
@@ -2919,8 +3678,28 @@ export function TeamTasksView() {
                         }
                       }}
                       placeholder="Add sub-task step..."
-                      className="flex-1 min-w-[180px] px-3 py-1.5 text-xs border border-[#E5E8EE] rounded-md"
+                      className="flex-1 min-w-[160px] px-3 py-1.5 text-xs border border-[#E5E8EE] rounded-md"
                     />
+                    <div className="flex items-center gap-1 border border-[#E5E8EE] rounded-md bg-white px-2 py-1">
+                      <Clock className="w-3 h-3 text-slate-400 shrink-0" />
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.25}
+                        aria-label="New sub-task time spent (hrs)"
+                        placeholder="0h"
+                        value={newChecklistHours}
+                        onChange={(e) => setNewChecklistHours(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddChecklistItem();
+                          }
+                        }}
+                        className="w-12 text-xs font-mono tabular-nums text-right text-[#14263D] focus:outline-none"
+                      />
+                      <span className="text-[11px] font-mono text-slate-400">hrs</span>
+                    </div>
                     <select
                       aria-label="New sub-task owner"
                       value={newChecklistAssignee}
@@ -3062,19 +3841,30 @@ export function TeamTasksView() {
                   >
                     <div className="flex flex-col items-center gap-1.5">
                       <Upload className="w-4 h-4 text-[#176B68]" />
-                      <div className="text-xs text-[#14263D]">
-                        Drag &amp; drop briefs, PDFs, spreadsheets, or artwork here, or{' '}
-                        <button
-                          type="button"
-                          disabled={uploadingFiles}
-                          onClick={() => taskFileInputRef.current?.click()}
-                          className="font-semibold text-[#176B68] hover:underline disabled:opacity-50"
-                        >
-                          {uploadingFiles ? 'Uploading...' : 'browse files'}
-                        </button>
-                      </div>
+                        <div className="font-semibold text-[#14263D]">
+                          {uploadingFiles && uploadProgress
+                            ? `Uploading ${uploadProgress.fileName} (${uploadProgress.percent}%)...`
+                            : 'Drag & drop supporting files or images here, or '}
+                          {!uploadingFiles && (
+                            <button
+                              type="button"
+                              onClick={() => taskFileInputRef.current?.click()}
+                              className="font-semibold text-[#176B68] hover:underline"
+                            >
+                              browse files
+                            </button>
+                          )}
+                        </div>
+                        {uploadingFiles && uploadProgress && (
+                          <div className="w-full max-w-xs h-1.5 bg-[#E5E8EE] rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-[#176B68] transition-all"
+                              style={{ width: `${uploadProgress.percent}%` }}
+                            />
+                          </div>
+                        )}
                       <div className="text-[11px] text-slate-400">
-                        Max 5 MB per file · PDF, DOCX, XLSX, CSV, MD, PNG, JPG, WEBP, SVG, FIG, PSD, AI, ZIP
+                        Max 25 MB per file · Stored in Firebase Storage · PDF, DOCX, XLSX, CSV, MD, PNG, JPG, WEBP, SVG, FIG, PSD, AI, ZIP
                       </div>
                     </div>
                   </div>
@@ -3151,11 +3941,14 @@ export function TeamTasksView() {
                 {(taskForm.attachments || []).map((att) => {
                   const canPreview =
                     att.sourceType === 'repository' ||
-                    (att.sourceType === 'upload' && isPreviewableImage(att.mimeType, att.name));
+                    (att.sourceType === 'upload' &&
+                      (isPreviewableImage(att.mimeType, att.name) ||
+                        isTextPreviewable(att.mimeType, att.name)));
+                  const isImg = isPreviewableImage(att.mimeType, att.name);
                   const IconComp =
                     att.sourceType === 'link'
                       ? Link2
-                      : att.category === 'Design Asset' || isPreviewableImage(att.mimeType, att.name)
+                      : att.category === 'Design Asset' || isImg
                         ? ImageIcon
                         : FileText;
 
@@ -3164,12 +3957,33 @@ export function TeamTasksView() {
                       key={att.id}
                       className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
                     >
-                      <div className="flex items-start gap-2 min-w-0 flex-1">
-                        <IconComp className="w-3.5 h-3.5 text-[#176B68] shrink-0 mt-0.5" />
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                        {isImg && att.downloadUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => void handlePreviewAttachment(att)}
+                            className="shrink-0 rounded overflow-hidden border border-[#E5E8EE] hover:border-[#C6A66B]"
+                            title="Preview image"
+                          >
+                            <img
+                              src={att.downloadUrl}
+                              alt={att.name}
+                              className="w-9 h-9 object-cover"
+                            />
+                          </button>
+                        ) : (
+                          <IconComp className="w-3.5 h-3.5 text-[#176B68] shrink-0 mt-0.5" />
+                        )}
                         <div className="min-w-0">
                           <div className="font-medium text-[#14263D] truncate">{att.name}</div>
                           <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5">
                             <span className="font-medium text-[#176B68]">{att.category}</span>
+                            {att.storagePath && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Firebase Storage</span>
+                              </>
+                            )}
                             {att.sizeBytes > 0 && (
                               <>
                                 <span aria-hidden="true">·</span>

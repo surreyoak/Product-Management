@@ -444,6 +444,9 @@ export interface TaskAttachment {
   sourceType: 'upload' | 'repository' | 'link';
   mimeType: string;
   sizeBytes: number;
+  storagePath?: string;
+  downloadUrl?: string;
+  storageBucket?: string;
   fileId?: string;
   repositoryDocId?: string;
   externalUrl?: string;
@@ -459,6 +462,7 @@ export interface TaskChecklistItem {
   done: boolean;
   assignee?: string;
   dueDate?: string;
+  timeSpentHours?: number;
 }
 
 export interface TaskPayload {

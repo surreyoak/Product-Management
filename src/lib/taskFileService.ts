@@ -1,10 +1,19 @@
 import {
+  deleteObject,
+  getBlob,
+  getDownloadURL,
+  ref,
+  uploadBytesResumable,
+} from 'firebase/storage';
+import firebaseConfig from '../../firebase-applet-config.json';
+import { auth, storage } from './firebase';
+import {
   TaskAttachment,
   TaskAttachmentCategory,
   WorkspaceRecord,
 } from '../types/erp';
 
-export const MAX_TASK_FILE_BYTES = 5 * 1024 * 1024; // 5 MB per attachment
+export const MAX_TASK_FILE_BYTES = 25 * 1024 * 1024; // 25 MB per attachment in Firebase Storage
 
 export const ACCEPTED_TASK_FILE_EXTENSIONS = [
   '.pdf',
@@ -30,6 +39,28 @@ export const ACCEPTED_TASK_FILE_EXTENSIONS = [
 
 export const ACCEPTED_FILE_INPUT_ATTR = ACCEPTED_TASK_FILE_EXTENSIONS.join(',');
 
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.csv': 'text/csv',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.fig': 'application/octet-stream',
+  '.psd': 'application/octet-stream',
+  '.ai': 'application/postscript',
+  '.zip': 'application/zip',
+};
+
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—';
   if (bytes < 1024) return `${bytes} B`;
@@ -46,13 +77,21 @@ export function isSafeHttpUrl(rawUrl: string): boolean {
   }
 }
 
+export function guessMimeType(fileName: string, fallbackType?: string): string {
+  if (fallbackType && fallbackType.trim()) return fallbackType;
+  const dotIdx = fileName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? fileName.slice(dotIdx).toLowerCase() : '';
+  return EXTENSION_MIME_MAP[ext] || 'application/octet-stream';
+}
+
 export function isPreviewableImage(mimeType?: string, fileName?: string): boolean {
   const mime = (mimeType || '').toLowerCase();
   if (
     mime === 'image/png' ||
     mime === 'image/jpeg' ||
     mime === 'image/webp' ||
-    mime === 'image/gif'
+    mime === 'image/gif' ||
+    mime === 'image/svg+xml'
   ) {
     return true;
   }
@@ -62,7 +101,20 @@ export function isPreviewableImage(mimeType?: string, fileName?: string): boolea
     lower.endsWith('.jpg') ||
     lower.endsWith('.jpeg') ||
     lower.endsWith('.webp') ||
-    lower.endsWith('.gif')
+    lower.endsWith('.gif') ||
+    lower.endsWith('.svg')
+  );
+}
+
+export function isTextPreviewable(mimeType?: string, fileName?: string): boolean {
+  const mime = (mimeType || '').toLowerCase();
+  if (mime.startsWith('text/') || mime === 'application/json') return true;
+  const lower = (fileName || '').toLowerCase();
+  return (
+    lower.endsWith('.txt') ||
+    lower.endsWith('.md') ||
+    lower.endsWith('.csv') ||
+    lower.endsWith('.json')
   );
 }
 
@@ -106,17 +158,32 @@ export function validateTaskFile(file: File): string | null {
   return null;
 }
 
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const res = String(reader.result || '');
-      const commaIdx = res.indexOf(',');
-      resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
-    };
-    reader.onerror = () => reject(new Error('Failed to read file from disk.'));
-    reader.readAsDataURL(file);
-  });
+function sanitizeStorageFileName(name: string): string {
+  const base = name.split(/[\\/]/).pop() || 'attachment';
+  return base.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 140) || 'attachment';
+}
+
+function formatStorageError(err: unknown): Error {
+  const code = (err as { code?: string } | undefined)?.code || '';
+  if (code === 'storage/unauthorized') {
+    return new Error(
+      `Firebase Storage permission denied for bucket ${firebaseConfig.storageBucket}. Ensure authenticated writes are enabled in Firebase Storage rules.`
+    );
+  }
+  if (code === 'storage/unauthenticated') {
+    return new Error('Please sign in with a verified account to upload files to Firebase Storage.');
+  }
+  if (code === 'storage/quota-exceeded') {
+    return new Error('Firebase Storage bucket quota exceeded.');
+  }
+  if (code === 'storage/canceled') {
+    return new Error('File upload was cancelled.');
+  }
+  if (code === 'storage/retry-limit-exceeded') {
+    return new Error('Upload timed out while connecting to Firebase Storage. Please try again.');
+  }
+  if (err instanceof Error) return err;
+  return new Error('Failed to upload file to Firebase Storage.');
 }
 
 export async function uploadTaskFile(params: {
@@ -126,59 +193,144 @@ export async function uploadTaskFile(params: {
   notes?: string;
   uploadedBy: string;
   uploadedByUid?: string;
-  getIdToken: () => Promise<string | null>;
+  getIdToken?: () => Promise<string | null>;
+  onProgress?: (percent: number) => void;
 }): Promise<TaskAttachment> {
   const validationError = validateTaskFile(params.file);
   if (validationError) {
     throw new Error(validationError);
   }
 
-  const dataBase64 = await readFileAsBase64(params.file);
-  const token = await params.getIdToken();
-  if (!token) {
-    throw new Error('Authentication required. Please sign in again.');
+  const activeUser = auth.currentUser;
+  if (!activeUser) {
+    throw new Error('Authentication required. Please sign in to upload files to Firebase Storage.');
   }
 
-  const resp = await fetch('/api/task-files/upload', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({
-      fileName: params.file.name,
-      mimeType: params.file.type || 'application/octet-stream',
-      dataBase64,
-      taskId: params.taskId || '',
-    }),
+  const contentType = guessMimeType(params.file.name, params.file.type);
+  const cleanName = sanitizeStorageFileName(params.file.name);
+  const scopeFolder = params.taskId
+    ? params.taskId.replace(/[^a-zA-Z0-9_-]/g, '_')
+    : `unassigned/${activeUser.uid}`;
+  const uniqueId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const storagePath = `task-attachments/${scopeFolder}/${uniqueId}-${cleanName}`;
+  const storageRef = ref(storage, storagePath);
+
+  await new Promise<void>((resolve, reject) => {
+    const uploadTask = uploadBytesResumable(storageRef, params.file, {
+      contentType,
+      customMetadata: {
+        originalName: params.file.name.slice(0, 180),
+        category: params.category,
+        taskId: params.taskId || 'draft',
+        uploadedByUid: params.uploadedByUid || activeUser.uid,
+      },
+    });
+
+    uploadTask.on(
+      'state_changed',
+      (snapshot) => {
+        if (snapshot.totalBytes > 0) {
+          const pct = Math.min(
+            100,
+            Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100)
+          );
+          params.onProgress?.(pct);
+        }
+      },
+      (error) => reject(formatStorageError(error)),
+      () => {
+        params.onProgress?.(100);
+        resolve();
+      }
+    );
   });
 
-  const json = (await resp.json().catch(() => ({}))) as {
-    fileId?: string;
-    name?: string;
-    mimeType?: string;
-    sizeBytes?: number;
-    uploadedAt?: string;
-    error?: string;
-  };
-
-  if (!resp.ok || !json.fileId) {
-    throw new Error(json.error || 'Failed to upload task attachment.');
+  let downloadUrl: string;
+  try {
+    downloadUrl = await getDownloadURL(storageRef);
+  } catch (err) {
+    throw formatStorageError(err);
   }
 
+  const trimmedNotes = params.notes?.trim();
+
   return {
-    id: `att-${json.fileId}`,
-    name: json.name || params.file.name,
+    id: `att-${uniqueId}`,
+    name: params.file.name,
     category: params.category,
     sourceType: 'upload',
-    mimeType: json.mimeType || params.file.type || 'application/octet-stream',
-    sizeBytes: json.sizeBytes ?? params.file.size,
-    fileId: json.fileId,
+    mimeType: contentType,
+    sizeBytes: params.file.size,
+    storagePath,
+    downloadUrl,
+    ...(firebaseConfig.storageBucket ? { storageBucket: firebaseConfig.storageBucket } : {}),
     uploadedBy: params.uploadedBy,
-    uploadedByUid: params.uploadedByUid,
-    uploadedAt: json.uploadedAt || new Date().toISOString(),
-    notes: params.notes?.trim() || undefined,
+    ...(params.uploadedByUid || activeUser.uid
+      ? { uploadedByUid: params.uploadedByUid || activeUser.uid }
+      : {}),
+    uploadedAt: new Date().toISOString(),
+    ...(trimmedNotes ? { notes: trimmedNotes } : {}),
   };
+}
+
+export async function fetchTaskAttachmentBlob(params: {
+  attachment: TaskAttachment;
+  getIdToken: () => Promise<string | null>;
+}): Promise<{ blob: Blob; blobUrl: string; mimeType: string }> {
+  const { attachment, getIdToken } = params;
+
+  if (attachment.storagePath) {
+    try {
+      const blob = await getBlob(ref(storage, attachment.storagePath));
+      const blobUrl = URL.createObjectURL(blob);
+      return {
+        blob,
+        blobUrl,
+        mimeType: blob.type || attachment.mimeType || 'application/octet-stream',
+      };
+    } catch {
+      if (attachment.downloadUrl && isSafeHttpUrl(attachment.downloadUrl)) {
+        const resp = await fetch(attachment.downloadUrl);
+        if (resp.ok) {
+          const blob = await resp.blob();
+          const blobUrl = URL.createObjectURL(blob);
+          return {
+            blob,
+            blobUrl,
+            mimeType: blob.type || attachment.mimeType || 'application/octet-stream',
+          };
+        }
+      }
+    }
+  }
+
+  if (attachment.downloadUrl && isSafeHttpUrl(attachment.downloadUrl)) {
+    const resp = await fetch(attachment.downloadUrl);
+    if (resp.ok) {
+      const blob = await resp.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      return {
+        blob,
+        blobUrl,
+        mimeType: blob.type || attachment.mimeType || 'application/octet-stream',
+      };
+    }
+  }
+
+  if (attachment.fileId) {
+    const { blobUrl, mimeType } = await fetchTaskFileBlobUrl({
+      fileId: attachment.fileId,
+      getIdToken,
+    });
+    const resp = await fetch(blobUrl);
+    const blob = await resp.blob();
+    return { blob, blobUrl, mimeType };
+  }
+
+  throw new Error('Attachment file could not be retrieved from storage.');
 }
 
 export async function fetchTaskFileBlobUrl(params: {
@@ -210,19 +362,48 @@ export async function downloadTaskAttachment(params: {
 }): Promise<void> {
   const { attachment, getIdToken, documents } = params;
 
-  if (attachment.sourceType === 'upload' && attachment.fileId) {
-    const { blobUrl } = await fetchTaskFileBlobUrl({
-      fileId: attachment.fileId,
-      getIdToken,
-    });
-    const a = document.createElement('a');
-    a.href = blobUrl;
-    a.download = attachment.name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
-    return;
+  if (attachment.sourceType === 'upload') {
+    if (attachment.storagePath || attachment.downloadUrl) {
+      try {
+        const { blobUrl } = await fetchTaskAttachmentBlob({ attachment, getIdToken });
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = attachment.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+        return;
+      } catch {
+        if (attachment.downloadUrl && isSafeHttpUrl(attachment.downloadUrl)) {
+          const a = document.createElement('a');
+          a.href = attachment.downloadUrl;
+          a.download = attachment.name;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          return;
+        }
+        throw new Error('Could not download file from Firebase Storage.');
+      }
+    }
+
+    if (attachment.fileId) {
+      const { blobUrl } = await fetchTaskFileBlobUrl({
+        fileId: attachment.fileId,
+        getIdToken,
+      });
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = attachment.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+      return;
+    }
   }
 
   if (attachment.sourceType === 'repository' && attachment.repositoryDocId) {
@@ -265,6 +446,24 @@ export async function downloadTaskAttachment(params: {
   }
 }
 
+export async function deleteTaskAttachmentStorage(params: {
+  attachment: TaskAttachment;
+  getIdToken: () => Promise<string | null>;
+}): Promise<void> {
+  const { attachment, getIdToken } = params;
+  if (attachment.storagePath) {
+    try {
+      await deleteObject(ref(storage, attachment.storagePath));
+    } catch {
+      // Ignore if object was already deleted or inaccessible
+    }
+    return;
+  }
+  if (attachment.fileId) {
+    await deleteTaskFileOnServer({ fileId: attachment.fileId, getIdToken });
+  }
+}
+
 export async function deleteTaskFileOnServer(params: {
   fileId: string;
   getIdToken: () => Promise<string | null>;
@@ -288,6 +487,9 @@ export function createRepositoryAttachment(params: {
 }): TaskAttachment {
   const { docRecord } = params;
   const sizeKb = Number(docRecord.payload?.fileSizeKb || 0);
+  const trimmedNotes =
+    params.notes?.trim() ||
+    (docRecord.payload?.category ? `Repo: ${docRecord.payload.category}` : undefined);
   return {
     id: `att-repo-${docRecord.id}-${Date.now()}`,
     name: String(docRecord.payload?.fileName || docRecord.title),
@@ -297,9 +499,9 @@ export function createRepositoryAttachment(params: {
     sizeBytes: sizeKb > 0 ? sizeKb * 1024 : 0,
     repositoryDocId: docRecord.id,
     uploadedBy: params.uploadedBy,
-    uploadedByUid: params.uploadedByUid,
+    ...(params.uploadedByUid ? { uploadedByUid: params.uploadedByUid } : {}),
     uploadedAt: new Date().toISOString(),
-    notes: params.notes?.trim() || (docRecord.payload?.category ? `Repo: ${docRecord.payload.category}` : undefined),
+    ...(trimmedNotes ? { notes: trimmedNotes } : {}),
   };
 }
 
@@ -314,6 +516,7 @@ export function createLinkAttachment(params: {
   if (!isSafeHttpUrl(params.url)) {
     throw new Error('Please enter a valid http:// or https:// URL.');
   }
+  const trimmedNotes = params.notes?.trim();
   return {
     id: `att-link-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     name: params.name.trim(),
@@ -323,9 +526,9 @@ export function createLinkAttachment(params: {
     sizeBytes: 0,
     externalUrl: params.url.trim(),
     uploadedBy: params.uploadedBy,
-    uploadedByUid: params.uploadedByUid,
+    ...(params.uploadedByUid ? { uploadedByUid: params.uploadedByUid } : {}),
     uploadedAt: new Date().toISOString(),
-    notes: params.notes?.trim() || undefined,
+    ...(trimmedNotes ? { notes: trimmedNotes } : {}),
   };
 }
 
