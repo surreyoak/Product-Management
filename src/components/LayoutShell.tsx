@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -8,6 +8,7 @@ import {
   Box,
   Calendar,
   CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
@@ -30,6 +31,7 @@ import {
   ShoppingBag,
   ShoppingCart,
   Sparkles,
+  Star,
   Trash2,
   Truck,
   Users,
@@ -37,20 +39,52 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useWorkspace } from '../context/WorkspaceContext';
-import { ModuleKey, USER_ROLES, UserRole } from '../types/erp';
+import {
+  InventoryPayload,
+  ModuleKey,
+  OrderPayload,
+  USER_ROLES,
+  UserRole,
+} from '../types/erp';
 import { formatUKDateTime } from '../lib/formatters';
+
+interface NavItemDef {
+  key: ModuleKey;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}
 
 interface NavGroup {
   label: string;
-  items: Array<{ key: ModuleKey; label: string; icon: React.ComponentType<{ className?: string }> }>;
+  items: NavItemDef[];
 }
 
 const NAV_GROUPS: NavGroup[] = [
   {
-    label: 'Executive',
+    label: 'Workspace',
     items: [
-      { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+      { key: 'dashboard', label: 'Executive Overview', icon: LayoutDashboard },
       { key: 'approvals', label: 'Approvals & Alerts', icon: ClipboardCheck },
+      { key: 'team-tasks', label: 'Tasks & Projects', icon: CheckSquare },
+    ],
+  },
+  {
+    label: 'CRM & Revenue',
+    items: [
+      { key: 'customers', label: 'Customer CRM', icon: Users },
+      { key: 'orders', label: 'Orders & Pipeline', icon: ShoppingCart },
+      { key: 'marketing', label: 'Campaigns & Ads', icon: Megaphone },
+      { key: 'social', label: 'Social Channels', icon: Calendar },
+      { key: 'influencers', label: 'Creator Partners', icon: Sparkles },
+    ],
+  },
+  {
+    label: 'Commerce & Stock',
+    items: [
+      { key: 'amazon', label: 'Amazon UK', icon: ShoppingBag },
+      { key: 'website', label: 'Website & Shopify', icon: Globe },
+      { key: 'inventory', label: 'Inventory & SKUs', icon: Box },
+      { key: 'purchase-orders', label: 'Purchase Orders', icon: Layers },
     ],
   },
   {
@@ -59,48 +93,27 @@ const NAV_GROUPS: NavGroup[] = [
       { key: 'product-research', label: 'Product Research', icon: FlaskConical },
       { key: 'competitors', label: 'Competitor Intel', icon: Activity },
       { key: 'suppliers', label: 'Suppliers & Quotes', icon: Truck },
-      { key: 'product-dev', label: 'R&D & Manufacturing', icon: Factory },
+      { key: 'product-dev', label: 'R&D & Formulas', icon: Factory },
       { key: 'packaging', label: 'Packaging Studio', icon: Package },
     ],
   },
   {
-    label: 'Commerce & Stock',
-    items: [
-      { key: 'amazon', label: 'Amazon UK', icon: ShoppingBag },
-      { key: 'website', label: 'Website & Shopify', icon: Globe },
-      { key: 'orders', label: 'Orders', icon: ShoppingCart },
-      { key: 'inventory', label: 'Inventory', icon: Box },
-      { key: 'purchase-orders', label: 'Purchase Orders', icon: Layers },
-    ],
-  },
-  {
-    label: 'Growth & CRM',
-    items: [
-      { key: 'marketing', label: 'Marketing & Ads', icon: Megaphone },
-      { key: 'social', label: 'Social Media', icon: Calendar },
-      { key: 'influencers', label: 'Influencers', icon: Sparkles },
-      { key: 'customers', label: 'Customer CRM', icon: Users },
-    ],
-  },
-  {
-    label: 'Finance & Compliance',
+    label: 'Finance & Admin',
     items: [
       { key: 'finance', label: 'Finance & P&L', icon: DollarSign },
       { key: 'compliance', label: 'UK Compliance', icon: ShieldCheck },
-      { key: 'documents', label: 'Documents', icon: FileText },
-      { key: 'team-tasks', label: 'Team & Tasks', icon: CheckSquare },
-    ],
-  },
-  {
-    label: 'AI & Governance',
-    items: [
-      { key: 'ai-centre', label: 'AI & Automation', icon: Bot },
+      { key: 'documents', label: 'Document Vault', icon: FileText },
       { key: 'reports', label: 'Reports & BI', icon: BarChart3 },
+      { key: 'ai-centre', label: 'AI Operations', icon: Bot },
       { key: 'integrations', label: 'Integrations', icon: Plug },
       { key: 'settings', label: 'Settings & RBAC', icon: Settings },
     ],
   },
 ];
+
+const DEFAULT_PINNED_MODULES: ModuleKey[] = ['dashboard', 'customers', 'orders', 'team-tasks'];
+const PINNED_STORAGE_KEY = 'inhire_crm_pinned_modules_v1';
+const COLLAPSED_GROUPS_STORAGE_KEY = 'inhire_crm_collapsed_groups_v1';
 
 interface LayoutShellProps {
   activeModule: ModuleKey;
@@ -122,13 +135,180 @@ export function LayoutShell({ activeModule, onSelectModule, children }: LayoutSh
     handlePurgeDemoData,
   } = useWorkspace();
 
+  const desktopNavRef = useRef<HTMLElement>(null);
+  const mobileNavRef = useRef<HTMLElement>(null);
+  const sidebarSearchRef = useRef<HTMLInputElement>(null);
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarFilter, setSidebarFilter] = useState('');
   const [globalSearch, setGlobalSearch] = useState('');
   const [notifOpen, setNotifOpen] = useState(false);
 
+  const [pinnedModules, setPinnedModules] = useState<ModuleKey[]>(() => {
+    try {
+      const raw = localStorage.getItem(PINNED_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed as ModuleKey[];
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return DEFAULT_PINNED_MODULES;
+  });
+
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem(COLLAPSED_GROUPS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed as Record<string, boolean>;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return {};
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(pinnedModules));
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [pinnedModules]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_GROUPS_STORAGE_KEY, JSON.stringify(collapsedGroups));
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [collapsedGroups]);
+
   const pendingApprovalsCount = approvals.filter((a) => a.currentStatus === 'Pending').length;
   const unreadNotifCount = notifications.filter((n) => !n.isRead).length;
+
+  const crmMetrics = useMemo(() => {
+    const openTicketsCount = customers.filter(
+      (c) => c.supportStatus === 'Open' || c.supportStatus === 'In Progress' || c.supportStatus === 'Escalated'
+    ).length;
+    const openTasksCount = records.tasks.filter(
+      (t) => t.status !== 'Completed' && t.status !== 'Cancelled'
+    ).length;
+    const activeOrdersCount = records.orders.filter((o) => {
+      const p = o.payload as OrderPayload;
+      const st = (o.status || '').toLowerCase();
+      return st !== 'cancelled' && st !== 'refunded' && p.paymentStatus !== 'Refunded';
+    }).length;
+    const lowStockCount = records.inventory.filter((inv) => {
+      const p = inv.payload as InventoryPayload;
+      return Number(p.availableStock ?? 0) <= Number(p.safetyStock ?? 0);
+    }).length;
+    const openPoCount = records.purchase_orders.filter(
+      (po) => po.status !== 'Completed' && po.status !== 'Cancelled'
+    ).length;
+
+    return {
+      totalCustomers: customers.length,
+      openTicketsCount,
+      openTasksCount,
+      activeOrdersCount,
+      lowStockCount,
+      totalSkus: records.inventory.length,
+      openPoCount,
+    };
+  }, [customers, records.tasks, records.orders, records.inventory, records.purchase_orders]);
+
+  const navBadgeMeta = useMemo<
+    Partial<Record<ModuleKey, { text: string; alert?: boolean; title: string }>>
+  >(() => {
+    return {
+      approvals:
+        pendingApprovalsCount > 0
+          ? {
+              text: String(pendingApprovalsCount),
+              alert: true,
+              title: `${pendingApprovalsCount} pending approvals`,
+            }
+          : undefined,
+      'team-tasks':
+        crmMetrics.openTasksCount > 0
+          ? {
+              text: String(crmMetrics.openTasksCount),
+              title: `${crmMetrics.openTasksCount} open tasks`,
+            }
+          : undefined,
+      customers:
+        crmMetrics.openTicketsCount > 0
+          ? {
+              text: `${crmMetrics.openTicketsCount} open`,
+              alert: true,
+              title: `${crmMetrics.totalCustomers} customers · ${crmMetrics.openTicketsCount} open support tickets`,
+            }
+          : crmMetrics.totalCustomers > 0
+            ? {
+                text: String(crmMetrics.totalCustomers),
+                title: `${crmMetrics.totalCustomers} customer records`,
+              }
+            : undefined,
+      orders:
+        crmMetrics.activeOrdersCount > 0
+          ? {
+              text: String(crmMetrics.activeOrdersCount),
+              title: `${crmMetrics.activeOrdersCount} active orders`,
+            }
+          : undefined,
+      inventory:
+        crmMetrics.lowStockCount > 0
+          ? {
+              text: `${crmMetrics.lowStockCount} low`,
+              alert: true,
+              title: `${crmMetrics.lowStockCount} SKUs at or below reorder level`,
+            }
+          : crmMetrics.totalSkus > 0
+            ? {
+                text: String(crmMetrics.totalSkus),
+                title: `${crmMetrics.totalSkus} inventory SKUs`,
+              }
+            : undefined,
+      'purchase-orders':
+        crmMetrics.openPoCount > 0
+          ? {
+              text: String(crmMetrics.openPoCount),
+              title: `${crmMetrics.openPoCount} active purchase orders`,
+            }
+          : undefined,
+    };
+  }, [pendingApprovalsCount, crmMetrics]);
+
+  const itemByKey = useMemo(() => {
+    const map = new Map<ModuleKey, NavItemDef>();
+    for (const grp of NAV_GROUPS) {
+      for (const item of grp.items) map.set(item.key, item);
+    }
+    return map;
+  }, []);
+
+  const visiblePinnedItems = useMemo(
+    () =>
+      pinnedModules
+        .map((key) => itemByKey.get(key))
+        .filter((item): item is NavItemDef => Boolean(item))
+        .filter((item) => canAccessModule(item.key)),
+    [pinnedModules, itemByKey, canAccessModule]
+  );
+
+  const togglePinModule = (key: ModuleKey) => {
+    setPinnedModules((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
+  const toggleGroupCollapse = (label: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [label]: !prev[label] }));
+  };
 
   // Global search results across workspace modules
   const searchResults = useMemo(() => {
@@ -170,115 +350,342 @@ export function LayoutShell({ activeModule, onSelectModule, children }: LayoutSh
     setGlobalSearch('');
   };
 
-  const renderNavContent = (collapsed: boolean) => (
-    <div className="flex flex-col h-full">
-      {/* Brand Header */}
-      <div className="h-16 px-4 flex items-center justify-between border-b border-white/10 shrink-0">
-        {!collapsed ? (
-          <div className="min-w-0">
-            <div className="flex items-center gap-2.5">
-              <div className="w-7 h-7 rounded bg-[#C6A66B] text-[#14263D] font-bold text-sm flex items-center justify-center shrink-0">
-                I
-              </div>
-              <span className="font-semibold text-sm text-white tracking-tight truncate">
-                INHIRE PRODUCTS
-              </span>
-            </div>
-          </div>
-        ) : (
-          <div className="w-8 h-8 rounded bg-[#C6A66B] text-[#14263D] font-bold text-sm flex items-center justify-center mx-auto">
-            I
-          </div>
-        )}
+  // Route mouse wheel scrolling anywhere in the dark sidebar region cleanly into its nav scroller
+  const handleDarkSidebarWheel = (e: React.WheelEvent<HTMLElement>, navEl: HTMLElement | null) => {
+    if (!navEl) return;
+    const canScroll = navEl.scrollHeight > navEl.clientHeight;
+    if (!canScroll) return;
+    const targetNode = e.target as Node | null;
+    if (!targetNode || !navEl.contains(targetNode)) {
+      navEl.scrollTop += e.deltaY;
+    }
+  };
+
+  const userInitials = useMemo(() => {
+    const source = (profile?.fullName || profile?.email || 'IN').trim();
+    const parts = source.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+    }
+    return source.slice(0, 2).toUpperCase();
+  }, [profile?.fullName, profile?.email]);
+
+  const renderNavItem = (item: NavItemDef, collapsed: boolean, showPinControl = true) => {
+    const Icon = item.icon;
+    const active = activeModule === item.key;
+    const isPinned = pinnedModules.includes(item.key);
+    const meta = navBadgeMeta[item.key];
+
+    return (
+      <div key={item.key} className="group relative flex items-center">
         <button
           type="button"
-          onClick={() => setSidebarCollapsed((c) => !c)}
-          aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          className="hidden lg:inline-flex p-1.5 rounded text-white/70 hover:text-white hover:bg-white/10 transition-colors"
+          onClick={() => handleNav(item.key)}
+          title={collapsed ? `${item.label}${meta ? ` (${meta.text})` : ''}` : meta?.title}
+          className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+            collapsed ? 'justify-center' : ''
+          } ${
+            active
+              ? 'bg-[#C6A66B]/18 text-[#C6A66B] border border-[#C6A66B]/35'
+              : 'text-[#F5F1E8]/80 hover:text-white hover:bg-white/[0.06] border border-transparent'
+          }`}
         >
-          {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+          <Icon
+            className={`w-4 h-4 shrink-0 ${
+              active ? 'text-[#C6A66B]' : 'text-[#F5F1E8]/70 group-hover:text-white'
+            }`}
+          />
+          {!collapsed && <span className="truncate flex-1 text-left">{item.label}</span>}
+          {!collapsed && meta && (
+            <span
+              className={`ml-auto text-[11px] font-mono tabular-nums shrink-0 ${
+                showPinControl ? 'group-hover:hidden' : ''
+              } ${
+                active
+                  ? 'text-[#C6A66B]'
+                  : meta.alert
+                    ? 'text-[#C6A66B] font-semibold'
+                    : 'text-[#F5F1E8]/50'
+              }`}
+            >
+              {meta.text}
+            </span>
+          )}
         </button>
+        {!collapsed && showPinControl && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              togglePinModule(item.key);
+            }}
+            aria-label={isPinned ? `Unpin ${item.label}` : `Pin ${item.label} to favorites`}
+            title={isPinned ? 'Unpin from favorites' : 'Pin to favorites'}
+            className={`absolute right-2 p-1 rounded transition-opacity ${
+              isPinned
+                ? 'opacity-0 group-hover:opacity-100 text-[#C6A66B] hover:bg-white/10'
+                : 'opacity-0 group-hover:opacity-100 text-[#F5F1E8]/45 hover:text-[#C6A66B] hover:bg-white/10'
+            }`}
+          >
+            <Star className={`w-3 h-3 ${isPinned ? 'fill-[#C6A66B]' : ''}`} />
+          </button>
+        )}
       </div>
+    );
+  };
 
-      {/* Navigation Groups */}
-      <nav className="flex-1 overflow-y-auto py-4 px-2.5 space-y-5">
-        {NAV_GROUPS.map((group) => {
-          const visibleItems = group.items.filter((i) => canAccessModule(i.key));
-          if (visibleItems.length === 0) return null;
-          return (
-            <div key={group.label}>
+  const renderNavContent = (collapsed: boolean, navRef: React.RefObject<HTMLElement | null>) => {
+    const term = sidebarFilter.trim().toLowerCase();
+    const filteredGroups = NAV_GROUPS.map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (i) =>
+          canAccessModule(i.key) &&
+          (!term || i.label.toLowerCase().includes(term) || group.label.toLowerCase().includes(term))
+      ),
+    })).filter((g) => g.items.length > 0);
+
+    return (
+      <div className="flex flex-col h-full min-h-0 select-none">
+        {/* Brand Header */}
+        <div className="h-16 px-3.5 flex items-center justify-between border-b border-white/10 shrink-0">
+          {!collapsed ? (
+            <div className="min-w-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-7 h-7 rounded bg-[#C6A66B] text-[#14263D] font-bold text-sm flex items-center justify-center shrink-0">
+                  I
+                </div>
+                <div className="min-w-0">
+                  <div className="font-semibold text-sm text-white tracking-tight truncate">
+                    INHIRE CRM
+                  </div>
+                  <div className="text-[10px] text-[#F5F1E8]/55 truncate">
+                    UK Operations Suite
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="w-8 h-8 rounded bg-[#C6A66B] text-[#14263D] font-bold text-sm flex items-center justify-center mx-auto">
+              I
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((c) => !c)}
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            className="hidden lg:inline-flex p-1.5 rounded text-white/70 hover:text-white hover:bg-white/10 transition-colors shrink-0"
+          >
+            {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+          </button>
+        </div>
+
+        {/* CRM Quick Module Jump */}
+        <div className="px-2.5 pt-3 pb-2 border-b border-white/[0.08] shrink-0">
+          {!collapsed ? (
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[#F5F1E8]/45 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={sidebarSearchRef}
+                type="text"
+                value={sidebarFilter}
+                onChange={(e) => setSidebarFilter(e.target.value)}
+                aria-label="Filter CRM modules"
+                placeholder="Quick jump module..."
+                className="w-full pl-8 pr-7 py-1.5 text-xs bg-white/[0.07] border border-white/10 rounded-md text-[#F5F1E8] placeholder:text-[#F5F1E8]/45 focus:outline-none focus:border-[#C6A66B]/60 focus:bg-white/[0.1]"
+              />
+              {sidebarFilter && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarFilter('')}
+                  aria-label="Clear module filter"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[#F5F1E8]/50 hover:text-white"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setSidebarCollapsed(false);
+                setTimeout(() => sidebarSearchRef.current?.focus(), 60);
+              }}
+              title="Search CRM modules"
+              aria-label="Search CRM modules"
+              className="w-full flex items-center justify-center py-1.5 rounded-md text-[#F5F1E8]/70 hover:text-white hover:bg-white/10 transition-colors"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
+        {/* Independent Scrollable Navigation Rail */}
+        <nav
+          ref={navRef}
+          aria-label="CRM Workspace Navigation"
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain sidebar-dark-scroll py-3 px-2.5 space-y-4"
+        >
+          {/* Pinned CRM Views */}
+          {!term && visiblePinnedItems.length > 0 && (
+            <div>
               {!collapsed && (
-                <div className="px-2.5 mb-1.5 text-[11px] font-medium text-[#F5F1E8]/55 tracking-wide">
-                  {group.label}
+                <div className="px-2.5 mb-1 flex items-center justify-between text-[11px] font-medium text-[#C6A66B]/85 tracking-wide">
+                  <span>Pinned Views</span>
+                  <span className="font-mono text-[10px] text-[#F5F1E8]/45 tabular-nums">
+                    {visiblePinnedItems.length}
+                  </span>
                 </div>
               )}
               <div className="space-y-0.5">
-                {visibleItems.map((item) => {
-                  const Icon = item.icon;
-                  const active = activeModule === item.key;
-                  return (
+                {visiblePinnedItems.map((item) => renderNavItem(item, collapsed, true))}
+              </div>
+              <div className="mt-3 border-b border-white/10" />
+            </div>
+          )}
+
+          {/* Collapsible CRM Module Groups */}
+          {filteredGroups.length === 0 ? (
+            !collapsed && (
+              <div className="px-2.5 py-4 text-xs text-[#F5F1E8]/55 text-center space-y-2">
+                <div>No modules match &ldquo;{sidebarFilter}&rdquo;</div>
+                <button
+                  type="button"
+                  onClick={() => setSidebarFilter('')}
+                  className="text-[#C6A66B] hover:underline font-medium"
+                >
+                  Reset filter
+                </button>
+              </div>
+            )
+          ) : (
+            filteredGroups.map((group) => {
+              const hasActiveChild = group.items.some((i) => i.key === activeModule);
+              const isGroupCollapsed =
+                !collapsed && !term && !hasActiveChild && Boolean(collapsedGroups[group.label]);
+
+              return (
+                <div key={group.label}>
+                  {!collapsed && (
                     <button
-                      key={item.key}
                       type="button"
-                      onClick={() => handleNav(item.key)}
-                      title={collapsed ? item.label : undefined}
-                      className={`w-full flex items-center gap-3 px-2.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                        active
-                          ? 'bg-[#C6A66B]/15 text-[#C6A66B] border border-[#C6A66B]/30'
-                          : 'text-[#F5F1E8]/80 hover:text-white hover:bg-white/5 border border-transparent'
-                      }`}
+                      onClick={() => toggleGroupCollapse(group.label)}
+                      className="w-full px-2.5 mb-1 flex items-center justify-between text-[11px] font-medium text-[#F5F1E8]/55 hover:text-[#F5F1E8]/90 tracking-wide transition-colors"
                     >
-                      <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#C6A66B]' : 'text-[#F5F1E8]/70'}`} />
-                      {!collapsed && <span className="truncate">{item.label}</span>}
-                      {!collapsed && item.key === 'approvals' && pendingApprovalsCount > 0 && (
-                        <span className="ml-auto text-[11px] font-mono text-[#C6A66B] tabular-nums">
-                          {pendingApprovalsCount}
-                        </span>
+                      <span>{group.label}</span>
+                      {isGroupCollapsed ? (
+                        <ChevronRight className="w-3 h-3 text-[#F5F1E8]/40" />
+                      ) : (
+                        <ChevronDown className="w-3 h-3 text-[#F5F1E8]/40" />
                       )}
                     </button>
-                  );
-                })}
-              </div>
-            </div>
-          );
-        })}
-      </nav>
+                  )}
+                  {!isGroupCollapsed && (
+                    <div className="space-y-0.5">
+                      {group.items.map((item) => renderNavItem(item, collapsed, true))}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </nav>
 
-      {/* Bottom Workspace Info */}
-      {!collapsed && (
-        <div className="p-3.5 border-t border-white/10 text-[11px] text-[#F5F1E8]/65 shrink-0">
-          <div className="font-medium text-[#F5F1E8]">UK Operations · GBP (£)</div>
-          <div className="mt-0.5">Europe/London · DD/MM/YYYY</div>
-        </div>
-      )}
-    </div>
-  );
+        {/* Bottom CRM Snapshot & Profile Card */}
+        {!collapsed ? (
+          <div className="border-t border-white/10 shrink-0 bg-[#101F33]">
+            {canAccessModule('customers') && (
+              <button
+                type="button"
+                onClick={() => handleNav('customers')}
+                className="w-full px-3.5 py-2.5 border-b border-white/10 text-left hover:bg-white/[0.05] transition-colors flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-[#F5F1E8]/90 truncate">
+                    CRM Desk · {crmMetrics.totalCustomers} Accounts
+                  </div>
+                  <div className="text-[10px] font-mono tabular-nums text-[#C6A66B] mt-0.5">
+                    {crmMetrics.openTicketsCount} open tickets · {crmMetrics.activeOrdersCount} orders
+                  </div>
+                </div>
+                <ChevronRight className="w-3.5 h-3.5 text-[#F5F1E8]/45 shrink-0" />
+              </button>
+            )}
+
+            <div className="px-3.5 py-2.5 flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-7 h-7 rounded bg-[#C6A66B]/20 border border-[#C6A66B]/40 text-[#C6A66B] text-[11px] font-semibold flex items-center justify-center shrink-0">
+                  {userInitials}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-white truncate">
+                    {profile?.fullName || profile?.email || 'Team Member'}
+                  </div>
+                  <div className="text-[10px] text-[#F5F1E8]/55 truncate">
+                    {effectiveRole} · GBP (£)
+                  </div>
+                </div>
+              </div>
+              {canAccessModule('settings') && (
+                <button
+                  type="button"
+                  onClick={() => handleNav('settings')}
+                  title="Workspace Settings & RBAC"
+                  aria-label="Workspace Settings & RBAC"
+                  className="p-1.5 rounded text-[#F5F1E8]/60 hover:text-white hover:bg-white/10 transition-colors shrink-0"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="p-2.5 border-t border-white/10 flex flex-col items-center gap-2 shrink-0 bg-[#101F33]">
+            <div
+              title={`${profile?.fullName || profile?.email} (${effectiveRole})`}
+              className="w-8 h-8 rounded bg-[#C6A66B]/20 border border-[#C6A66B]/40 text-[#C6A66B] text-[11px] font-semibold flex items-center justify-center"
+            >
+              {userInitials}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-[#F7F8FA] flex text-[#14263D]">
-      {/* Desktop Sidebar */}
+      {/* Desktop Sticky Viewport-Locked Dark CRM Sidebar */}
       <aside
-        className={`hidden lg:flex flex-col bg-[#14263D] shrink-0 transition-all duration-200 ${
-          sidebarCollapsed ? 'w-[70px]' : 'w-[252px]'
+        onWheel={(e) => handleDarkSidebarWheel(e, desktopNavRef.current)}
+        className={`hidden lg:flex flex-col sticky top-0 h-screen overflow-hidden overscroll-contain bg-[#14263D] border-r border-white/10 shrink-0 transition-all duration-200 ${
+          sidebarCollapsed ? 'w-[72px]' : 'w-[258px]'
         }`}
       >
-        {renderNavContent(sidebarCollapsed)}
+        {renderNavContent(sidebarCollapsed, desktopNavRef)}
       </aside>
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-[264px] bg-[#14263D] h-full flex flex-col">
-            <div className="flex justify-end p-2 border-b border-white/10">
+          <div
+            onWheel={(e) => handleDarkSidebarWheel(e, mobileNavRef.current)}
+            className="w-[268px] bg-[#14263D] h-full flex flex-col overflow-hidden overscroll-contain"
+          >
+            <div className="flex justify-end p-2 border-b border-white/10 shrink-0">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
+                aria-label="Close navigation menu"
                 className="p-2 text-white/80 hover:text-white"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            {renderNavContent(false)}
+            <div className="flex-1 min-h-0">
+              {renderNavContent(false, mobileNavRef)}
+            </div>
           </div>
           <div className="flex-1 bg-black/40" onClick={() => setMobileMenuOpen(false)} />
         </div>

@@ -46,3 +46,26 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(20, 38, 61, 0.3);
 }
+
+/* Dark sidebar custom scrollbar (#14263D background) */
+.sidebar-dark-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(245, 241, 232, 0.22) transparent;
+}
+
+.sidebar-dark-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.sidebar-dark-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sidebar-dark-scroll::-webkit-scrollbar-thumb {
+  background: rgba(245, 241, 232, 0.22);
+  border-radius: 3px;
+}
+
+.sidebar-dark-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(198, 166, 107, 0.65);
+}

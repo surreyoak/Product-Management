@@ -84,6 +84,17 @@ import {
   validateStatusAgainstDependencies,
   wouldCreateDependencyCycle,
 } from '../../lib/taskDependencies';
+import {
+  buildDownstreamAlertsForCompletedPredecessor,
+  buildOverdueTaskAlerts,
+  clipNotificationText,
+  extractTaskTitleFromNotification,
+  getNotificationMillis,
+  loadOverdueNotificationLedger,
+  saveOverdueNotificationLedger,
+  TaskNotificationKind,
+  TaskNotificationType,
+} from '../../lib/taskNotificationService';
 import { TaskGanttTimeline } from './TaskGanttTimeline';
 import { ModuleHeader } from '../ui/ModuleHeader';
 import { Modal } from '../ui/Modal';
@@ -232,7 +243,7 @@ function sanitizeChecklistForSave(checklist?: TaskChecklistItem[]): TaskChecklis
 
 interface TaskToastAlert {
   id: string;
-  kind: 'status' | 'subtask' | 'assignment';
+  kind: TaskNotificationKind;
   title: string;
   message: string;
   assignee: string;
@@ -245,6 +256,7 @@ export function TeamTasksView() {
     records,
     usersList,
     notifications,
+    isLoading: workspaceLoading,
     createRecord,
     updateRecord,
     deleteRecord,
@@ -329,10 +341,14 @@ export function TeamTasksView() {
   const [toasts, setToasts] = useState<TaskToastAlert[]>([]);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [alertsScope, setAlertsScope] = useState<'mine' | 'all'>('mine');
+  const [liveTodayIso, setLiveTodayIso] = useState<string>(() => toIsoToday(0));
   const alertsContainerRef = useRef<HTMLDivElement>(null);
   const seenNotifIdsRef = useRef<Set<string> | null>(null);
   const recentLocalToastKeysRef = useRef<Map<string, number>>(new Map());
   const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const prevTaskStatusesRef = useRef<Map<string, string> | null>(null);
+  const recentPredDispatchRef = useRef<Map<string, number>>(new Map());
+  const overdueLedgerRef = useRef<Set<string>>(loadOverdueNotificationLedger());
   const [projectForm, setProjectForm] = useState({
     title: '',
     description: '',
@@ -363,6 +379,26 @@ export function TeamTasksView() {
     return () => {
       toastTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
       toastTimersRef.current.clear();
+    };
+  }, []);
+
+  // Keep liveTodayIso ticking every 60s and on tab focus for real-time overdue detection
+  useEffect(() => {
+    const syncDate = () => {
+      const current = toIsoToday(0);
+      setLiveTodayIso((prev) => (prev === current ? prev : current));
+    };
+    const intervalId = window.setInterval(syncDate, 60000);
+    const onFocus = () => syncDate();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncDate();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
 
@@ -402,17 +438,7 @@ export function TeamTasksView() {
   const taskAlerts = useMemo(() => {
     return notifications
       .filter((n) => n.linkModule === 'team-tasks')
-      .sort((a, b) => {
-        const ta =
-          typeof (a.createdAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
-            ? (a.createdAt as { toMillis: () => number }).toMillis()
-            : 0;
-        const tb =
-          typeof (b.createdAt as { toMillis?: () => number } | undefined)?.toMillis === 'function'
-            ? (b.createdAt as { toMillis: () => number }).toMillis()
-            : 0;
-        return tb - ta;
-      });
+      .sort((a, b) => getNotificationMillis(b.createdAt) - getNotificationMillis(a.createdAt));
   }, [notifications]);
 
   const isAlertForCurrentUser = (n: { message: string; title: string; department: string }) => {
@@ -450,7 +476,7 @@ export function TeamTasksView() {
     const now = Date.now();
     // Prune expired dedupe keys
     recentLocalToastKeysRef.current.forEach((ts, key) => {
-      if (now - ts > 6000) recentLocalToastKeysRef.current.delete(key);
+      if (now - ts > 8000) recentLocalToastKeysRef.current.delete(key);
     });
 
     for (const n of notifications) {
@@ -461,18 +487,27 @@ export function TeamTasksView() {
 
       const dedupeKey = `${n.type}::${n.title}`;
       const localTs = recentLocalToastKeysRef.current.get(dedupeKey);
-      if (localTs && now - localTs < 6000) continue;
+      if (localTs && now - localTs < 8000) continue;
 
       if (!isExecutiveAssigner && !isAlertForCurrentUser(n)) continue;
 
       const kind: TaskToastAlert['kind'] =
         n.type === 'Sub-task Added'
           ? 'subtask'
-          : n.type === 'Task Status Change'
-            ? 'status'
-            : 'assignment';
+          : n.type === 'Predecessor Completed' || n.title.startsWith('Task Unblocked:')
+            ? 'predecessor'
+            : n.type === 'Task Overdue' || n.title.startsWith('Task Overdue:')
+              ? 'overdue'
+              : n.type === 'Task Status Change'
+                ? 'status'
+                : 'assignment';
 
-      const matchingTask = records.tasks.find((t) => n.title.endsWith(`: ${t.title}`));
+      const extractedTitle = extractTaskTitleFromNotification(n.title);
+      const matchingTask = records.tasks.find(
+        (t) =>
+          n.title.endsWith(`: ${t.title}`) ||
+          (extractedTitle !== null && t.title === extractedTitle)
+      );
 
       enqueueToast({
         kind,
@@ -486,32 +521,47 @@ export function TeamTasksView() {
   }, [notifications, records.tasks, isExecutiveAssigner, profile]);
 
   const emitTaskNotification = async (input: {
-    kind: TaskToastAlert['kind'];
-    type: 'Sub-task Added' | 'Task Status Change' | 'Task Assignment';
+    kind: TaskNotificationKind;
+    type: TaskNotificationType;
     title: string;
     message: string;
     department: string;
     assignee: string;
     taskId?: string;
+    onlyToastIfRelevant?: boolean;
   }) => {
-    const dedupeKey = `${input.type}::${input.title}`;
+    const safeTitle = clipNotificationText(input.title, 180);
+    const safeMessage = clipNotificationText(input.message, 500);
+    const safeDepartment = clipNotificationText(input.department || 'Management', 80);
+    const dedupeKey = `${input.type}::${safeTitle}`;
     recentLocalToastKeysRef.current.set(dedupeKey, Date.now());
 
-    enqueueToast({
-      kind: input.kind,
-      title: input.title,
-      message: input.message,
-      assignee: input.assignee,
-      department: input.department,
-      taskId: input.taskId,
-    });
+    const shouldShowLocalToast =
+      !input.onlyToastIfRelevant ||
+      isExecutiveAssigner ||
+      isAlertForCurrentUser({
+        title: safeTitle,
+        message: safeMessage,
+        department: safeDepartment,
+      });
+
+    if (shouldShowLocalToast) {
+      enqueueToast({
+        kind: input.kind,
+        title: safeTitle,
+        message: safeMessage,
+        assignee: input.assignee,
+        department: safeDepartment,
+        taskId: input.taskId,
+      });
+    }
 
     try {
       await pushNotification({
-        title: input.title,
-        message: input.message,
+        title: safeTitle,
+        message: safeMessage,
         type: input.type,
-        department: input.department,
+        department: safeDepartment,
         linkModule: 'team-tasks',
       });
     } catch (err) {
@@ -520,7 +570,12 @@ export function TeamTasksView() {
   };
 
   const getUnreadAlertsForTask = (taskTitle: string) =>
-    taskAlerts.filter((n) => !n.isRead && n.title.endsWith(`: ${taskTitle}`));
+    taskAlerts.filter(
+      (n) =>
+        !n.isRead &&
+        (n.title.endsWith(`: ${taskTitle}`) ||
+          extractTaskTitleFromNotification(n.title) === taskTitle)
+    );
 
   const markTaskAlertsRead = (taskTitle: string) => {
     const matching = getUnreadAlertsForTask(taskTitle);
@@ -1034,34 +1089,146 @@ export function TeamTasksView() {
     }
   };
 
-  const notifyUnblockedDownstreamTasks = async (completedTaskId: string, completedTaskTitle: string) => {
-    const statusLookup = (item: WorkspaceRecord<TaskPayload>) =>
-      item.id === completedTaskId ? 'Completed' : getEffectiveStatus(item);
-
-    const candidates = records.tasks.filter((candidate) => {
-      if (candidate.id === completedTaskId) return false;
-      const st = getEffectiveStatus(candidate);
-      if (st === 'Completed' || st === 'Cancelled') return false;
-      const deps = getExplicitTaskDependencies(candidate);
-      if (!deps.some((d) => d.predecessorTaskId === completedTaskId && d.enforceBlocking !== false)) {
-        return false;
-      }
-      return !isTaskStartBlocked(candidate, records.tasks, statusLookup);
+  const notifyUnblockedDownstreamTasks = async (
+    completedTaskId: string,
+    completedTaskTitle: string
+  ) => {
+    const alerts = buildDownstreamAlertsForCompletedPredecessor({
+      completedTaskId,
+      completedTaskTitle,
+      allTasks: records.tasks,
+      getEffectiveStatus,
     });
 
-    for (const downstream of candidates) {
-      const dp = downstream.payload as TaskPayload;
+    const now = Date.now();
+    for (const alert of alerts) {
+      recentPredDispatchRef.current.set(alert.dedupeKey, now);
       await emitTaskNotification({
-        kind: 'status',
-        type: 'Task Status Change',
-        title: `Task Unblocked: ${downstream.title}`,
-        message: `Assigned to ${dp.assignedTo} · Predecessor "${completedTaskTitle}" was completed — this task is now unblocked and ready to start.`,
-        department: dp.department,
-        assignee: dp.assignedTo,
-        taskId: downstream.id,
+        kind: alert.kind,
+        type: alert.type,
+        title: alert.title,
+        message: alert.message,
+        department: alert.department,
+        assignee: alert.assignee,
+        taskId: alert.taskId,
       });
     }
   };
+
+  // Real-time watcher: detects remote/cross-module predecessor completions via Firestore snapshot
+  useEffect(() => {
+    if (workspaceLoading) return;
+
+    if (prevTaskStatusesRef.current === null) {
+      const initial = new Map<string, string>();
+      for (const t of records.tasks) initial.set(t.id, t.status);
+      prevTaskStatusesRef.current = initial;
+      return;
+    }
+
+    const prevMap = prevTaskStatusesRef.current;
+    const newlyCompleted: WorkspaceRecord<TaskPayload>[] = [];
+    const nextMap = new Map<string, string>();
+
+    for (const t of records.tasks) {
+      nextMap.set(t.id, t.status);
+      const prevStatus = prevMap.get(t.id);
+      if (prevStatus && prevStatus !== 'Completed' && t.status === 'Completed') {
+        newlyCompleted.push(t);
+      }
+    }
+    prevTaskStatusesRef.current = nextMap;
+
+    if (newlyCompleted.length === 0) return;
+
+    const now = Date.now();
+    recentPredDispatchRef.current.forEach((ts, key) => {
+      if (now - ts > 15000) recentPredDispatchRef.current.delete(key);
+    });
+
+    const pendingRemoteAlerts = newlyCompleted.flatMap((completed) =>
+      buildDownstreamAlertsForCompletedPredecessor({
+        completedTaskId: completed.id,
+        completedTaskTitle: completed.title,
+        allTasks: records.tasks,
+        getEffectiveStatus: (item) => item.status,
+      })
+    ).filter((alert) => {
+      const localTs = recentPredDispatchRef.current.get(alert.dedupeKey);
+      return !localTs || now - localTs > 10000;
+    });
+
+    if (pendingRemoteAlerts.length === 0) return;
+
+    // Slight delay lets the originating client's notification arrive via onSnapshot before deduplicating
+    const timer = window.setTimeout(() => {
+      const cutoffMs = Date.now() - 20000;
+      for (const alert of pendingRemoteAlerts) {
+        const localTs = recentPredDispatchRef.current.get(alert.dedupeKey);
+        if (localTs && Date.now() - localTs < 15000) continue;
+
+        const existsRecently = notifications.some(
+          (n) =>
+            n.linkModule === 'team-tasks' &&
+            (n.type === 'Predecessor Completed' || n.type === 'Task Status Change') &&
+            n.title === alert.title &&
+            getNotificationMillis(n.createdAt) >= cutoffMs
+        );
+        if (existsRecently) continue;
+
+        recentPredDispatchRef.current.set(alert.dedupeKey, Date.now());
+        void emitTaskNotification({
+          kind: alert.kind,
+          type: alert.type,
+          title: alert.title,
+          message: alert.message,
+          department: alert.department,
+          assignee: alert.assignee,
+          taskId: alert.taskId,
+          onlyToastIfRelevant: true,
+        });
+      }
+    }, 650);
+
+    return () => window.clearTimeout(timer);
+  }, [records.tasks, notifications, workspaceLoading]);
+
+  // Real-time watcher: alerts assigned team members when tasks become overdue
+  useEffect(() => {
+    if (workspaceLoading || records.tasks.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      const { alerts, newlyMarkedLedgerKeys } = buildOverdueTaskAlerts({
+        tasks: records.tasks,
+        todayIso: liveTodayIso,
+        existingNotifications: notifications,
+        dispatchedLedger: overdueLedgerRef.current,
+        getEffectiveStatus: (item) => optimisticStatuses[item.id] ?? item.status,
+      });
+
+      if (newlyMarkedLedgerKeys.length > 0) {
+        for (const key of newlyMarkedLedgerKeys) {
+          overdueLedgerRef.current.add(key);
+        }
+        saveOverdueNotificationLedger(overdueLedgerRef.current);
+      }
+
+      for (const alert of alerts) {
+        void emitTaskNotification({
+          kind: alert.kind,
+          type: alert.type,
+          title: alert.title,
+          message: alert.message,
+          department: alert.department,
+          assignee: alert.assignee,
+          taskId: alert.taskId,
+          onlyToastIfRelevant: true,
+        });
+      }
+    }, 900);
+
+    return () => window.clearTimeout(timer);
+  }, [records.tasks, notifications, liveTodayIso, workspaceLoading, optimisticStatuses]);
 
   const handleQuickStatusChange = async (
     task: WorkspaceRecord<TaskPayload>,
@@ -2069,14 +2236,24 @@ export function TeamTasksView() {
                       if (shown.length === 0) {
                         return (
                           <div className="p-5 text-center text-xs text-slate-500">
-                            No task status or sub-task alerts in this view yet.
+                            No task alerts in this view yet. Unblocked dependencies and overdue tasks will appear here in real time.
                           </div>
                         );
                       }
                       return shown.slice(0, 15).map((n) => {
-                        const matchedTask = records.tasks.find((t) =>
-                          n.title.endsWith(`: ${t.title}`)
+                        const extractedTitle = extractTaskTitleFromNotification(n.title);
+                        const matchedTask = records.tasks.find(
+                          (t) =>
+                            n.title.endsWith(`: ${t.title}`) ||
+                            (extractedTitle !== null && t.title === extractedTitle)
                         );
+                        const isOverdueAlert =
+                          n.type === 'Task Overdue' || n.title.startsWith('Task Overdue:');
+                        const isPredecessorAlert =
+                          n.type === 'Predecessor Completed' ||
+                          n.title.startsWith('Task Unblocked:') ||
+                          n.title.startsWith('Predecessor Completed:');
+
                         return (
                           <div
                             key={n.id}
@@ -2087,20 +2264,43 @@ export function TeamTasksView() {
                                 setAlertsOpen(false);
                               }
                             }}
-                            className={`px-4 py-3 text-xs cursor-pointer hover:bg-[#F5F1E8]/50 transition-colors ${
-                              !n.isRead ? 'bg-[#F5F1E8]/35' : 'bg-white'
+                            className={`px-4 py-3 text-xs cursor-pointer transition-colors ${
+                              isOverdueAlert && !n.isRead
+                                ? 'bg-rose-50/70 hover:bg-rose-50'
+                                : !n.isRead
+                                  ? 'bg-[#F5F1E8]/45 hover:bg-[#F5F1E8]/70'
+                                  : 'bg-white hover:bg-[#F7F8FA]'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-semibold text-[#14263D] truncate">
-                                {n.title}
-                              </span>
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {isOverdueAlert ? (
+                                  <AlertTriangle className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                                ) : isPredecessorAlert ? (
+                                  <GitBranch className="w-3.5 h-3.5 text-[#176B68] shrink-0" />
+                                ) : n.type === 'Sub-task Added' ? (
+                                  <CheckSquare className="w-3.5 h-3.5 text-[#176B68] shrink-0" />
+                                ) : (
+                                  <Bell className="w-3.5 h-3.5 text-[#C6A66B] shrink-0" />
+                                )}
+                                <span
+                                  className={`font-semibold truncate ${
+                                    isOverdueAlert ? 'text-rose-800' : 'text-[#14263D]'
+                                  }`}
+                                >
+                                  {n.title}
+                                </span>
+                              </div>
                               <span
                                 className={`text-[10px] font-mono shrink-0 ${
-                                  !n.isRead ? 'text-[#176B68] font-semibold' : 'text-slate-400'
+                                  !n.isRead
+                                    ? isOverdueAlert
+                                      ? 'text-rose-700 font-semibold'
+                                      : 'text-[#176B68] font-semibold'
+                                    : 'text-slate-400'
                                 }`}
                               >
-                                {!n.isRead ? 'Unread' : n.type}
+                                {!n.isRead ? (isOverdueAlert ? 'Overdue' : 'Unread') : n.type}
                               </span>
                             </div>
                             <p className="text-slate-600 mt-0.5 leading-relaxed">{n.message}</p>
@@ -5507,7 +5707,7 @@ export function TeamTasksView() {
         </form>
       </Modal>
 
-      {/* Live Toast Alerts for Sub-task Additions & Status Changes */}
+      {/* Live Toast Alerts for Predecessor Unblocks, Overdue Tasks & Status Changes */}
       {toasts.length > 0 && (
         <div
           aria-live="polite"
@@ -5521,24 +5721,42 @@ export function TeamTasksView() {
             const label =
               toast.kind === 'subtask'
                 ? 'Sub-task Added'
-                : toast.kind === 'status'
-                  ? 'Status Update'
-                  : 'Task Assigned';
+                : toast.kind === 'predecessor'
+                  ? 'Predecessor Completed'
+                  : toast.kind === 'overdue'
+                    ? 'Overdue Alert'
+                    : toast.kind === 'status'
+                      ? 'Status Update'
+                      : 'Task Assigned';
+
+            const borderClass =
+              toast.kind === 'overdue'
+                ? 'border-rose-300 bg-rose-50/40'
+                : toast.kind === 'predecessor'
+                  ? 'border-[#176B68]/50 bg-white'
+                  : 'border-[#C6A66B]/70 bg-white';
+
+            const headerTextClass =
+              toast.kind === 'overdue' ? 'text-rose-700' : 'text-[#176B68]';
 
             return (
               <div
                 key={toast.id}
                 role="status"
-                className="bg-white border border-[#C6A66B]/70 rounded-lg shadow-lg p-3.5 text-xs"
+                className={`border rounded-lg shadow-lg p-3.5 text-xs ${borderClass}`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-1.5 min-w-0">
                     {toast.kind === 'subtask' ? (
                       <CheckSquare className="w-3.5 h-3.5 text-[#176B68] shrink-0" />
+                    ) : toast.kind === 'predecessor' ? (
+                      <GitBranch className="w-3.5 h-3.5 text-[#176B68] shrink-0" />
+                    ) : toast.kind === 'overdue' ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-700 shrink-0" />
                     ) : (
                       <Bell className="w-3.5 h-3.5 text-[#C6A66B] shrink-0" />
                     )}
-                    <span className="font-semibold text-[#176B68] whitespace-nowrap">
+                    <span className={`font-semibold whitespace-nowrap ${headerTextClass}`}>
                       {label}
                     </span>
                     <span className="text-slate-300" aria-hidden="true">·</span>

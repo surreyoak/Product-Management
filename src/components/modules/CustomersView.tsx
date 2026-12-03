@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Bot, Plus, Trash2 } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext';
 import { useAuth } from '../../context/AuthContext';
@@ -11,11 +11,13 @@ import { StatusText } from '../ui/StatusText';
 
 const SEGMENTS: CustomerRecord['segment'][] = ['New', 'Returning', 'VIP', 'High-Value', 'Inactive', 'Subscription'];
 const SUPPORT_STATES: CustomerRecord['supportStatus'][] = ['None', 'Open', 'In Progress', 'Resolved', 'Escalated'];
+const TICKET_PRIORITIES: NonNullable<CustomerRecord['ticketPriority']>[] = ['Low', 'Medium', 'High', 'Urgent'];
 
 export function CustomersView() {
   const { customers, createCustomer, updateCustomer, deleteCustomer, isLoading } = useWorkspace();
   const { getIdToken } = useAuth();
   const [segmentFilter, setSegmentFilter] = useState('All');
+  const [supportFilter, setSupportFilter] = useState('All');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<CustomerRecord | null>(null);
   const [aiDraft, setAiDraft] = useState<string | null>(null);
@@ -38,7 +40,46 @@ export function CustomersView() {
     notes: '',
   });
 
-  const filtered = customers.filter((c) => segmentFilter === 'All' || c.segment === segmentFilter);
+  const crmSummary = useMemo(() => {
+    const totalLtv = customers.reduce((sum, c) => sum + Number(c.ltvGbp || 0), 0);
+    const vipCount = customers.filter((c) => c.segment === 'VIP' || c.segment === 'High-Value').length;
+    const openTickets = customers.filter(
+      (c) => c.supportStatus === 'Open' || c.supportStatus === 'In Progress' || c.supportStatus === 'Escalated'
+    ).length;
+    const optedInCount = customers.filter((c) => c.marketingConsent).length;
+    return { totalLtv, vipCount, openTickets, optedInCount };
+  }, [customers]);
+
+  const filtered = customers.filter((c) => {
+    if (segmentFilter !== 'All' && c.segment !== segmentFilter) return false;
+    if (supportFilter === 'ActiveTickets') {
+      return c.supportStatus === 'Open' || c.supportStatus === 'In Progress' || c.supportStatus === 'Escalated';
+    }
+    if (supportFilter !== 'All' && c.supportStatus !== supportFilter) return false;
+    return true;
+  });
+
+  const openNewCustomer = () => {
+    setEditing(null);
+    setAiDraft(null);
+    setForm({
+      fullName: '',
+      email: '',
+      telephone: '',
+      city: 'London, UK',
+      segment: 'New',
+      totalOrders: 1,
+      totalSpendGbp: 18.99,
+      ltvGbp: 18.99,
+      marketingConsent: false,
+      supportStatus: 'None',
+      ticketSubject: '',
+      ticketPriority: 'Low',
+      assignedAgent: 'Customer Support Desk',
+      notes: '',
+    });
+    setModalOpen(true);
+  };
 
   const openEdit = (c: CustomerRecord) => {
     setEditing(c);
@@ -171,11 +212,7 @@ export function CustomersView() {
         actions={
           <button
             type="button"
-            onClick={() => {
-              setEditing(null);
-              setAiDraft(null);
-              setModalOpen(true);
-            }}
+            onClick={openNewCustomer}
             className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#14263D] text-white rounded-md text-xs font-medium hover:bg-[#1e3757]"
           >
             <Plus className="w-3.5 h-3.5 text-[#C6A66B]" />
@@ -183,6 +220,74 @@ export function CustomersView() {
           </button>
         }
       />
+
+      {/* CRM Executive Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-5">
+        <button
+          type="button"
+          onClick={() => {
+            setSegmentFilter('All');
+            setSupportFilter('All');
+          }}
+          className="bg-white border border-[#E5E8EE] rounded-lg p-4 text-left hover:border-[#C6A66B] transition-colors"
+        >
+          <div className="text-xs text-slate-500">Customer Accounts</div>
+          <div className="text-2xl font-mono font-semibold text-[#14263D] tabular-nums mt-1">
+            {customers.length}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+            {crmSummary.optedInCount} UK marketing opted-in
+          </div>
+        </button>
+
+        <div className="bg-white border border-[#E5E8EE] rounded-lg p-4">
+          <div className="text-xs text-slate-500">Portfolio Lifetime Value</div>
+          <div className="text-2xl font-mono font-semibold text-[#176B68] tabular-nums mt-1">
+            {formatGBP(crmSummary.totalLtv)}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+            Avg {formatGBP(customers.length > 0 ? crmSummary.totalLtv / customers.length : 0)} / account
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSegmentFilter('VIP');
+            setSupportFilter('All');
+          }}
+          className="bg-white border border-[#E5E8EE] rounded-lg p-4 text-left hover:border-[#C6A66B] transition-colors"
+        >
+          <div className="text-xs text-slate-500">VIP &amp; High-Value</div>
+          <div className="text-2xl font-mono font-semibold text-[#14263D] tabular-nums mt-1">
+            {crmSummary.vipCount}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-0.5">
+            Priority retention tier
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSegmentFilter('All');
+            setSupportFilter('ActiveTickets');
+          }}
+          className="bg-white border border-[#E5E8EE] rounded-lg p-4 text-left hover:border-[#C6A66B] transition-colors"
+        >
+          <div className="text-xs text-slate-500">Open Support Tickets</div>
+          <div
+            className={`text-2xl font-mono font-semibold tabular-nums mt-1 ${
+              crmSummary.openTickets > 0 ? 'text-amber-700' : 'text-[#176B68]'
+            }`}
+          >
+            {crmSummary.openTickets}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-0.5">
+            Click to filter active cases
+          </div>
+        </button>
+      </div>
 
       <DataTable
         data={filtered}
@@ -193,21 +298,39 @@ export function CustomersView() {
         searchFilter={(c, t) =>
           c.fullName.toLowerCase().includes(t) ||
           c.email.toLowerCase().includes(t) ||
+          (c.city || '').toLowerCase().includes(t) ||
           (c.ticketSubject || '').toLowerCase().includes(t)
         }
         toolbarExtra={
-          <select
-            value={segmentFilter}
-            onChange={(e) => setSegmentFilter(e.target.value)}
-            className="text-xs border border-[#E5E8EE] rounded-md px-2.5 py-1.5 bg-[#F7F8FA]"
-          >
-            <option value="All">All Segments</option>
-            {SEGMENTS.map((s) => (
-              <option key={s} value={s}>
-                {s}
-              </option>
-            ))}
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter by customer segment"
+              value={segmentFilter}
+              onChange={(e) => setSegmentFilter(e.target.value)}
+              className="text-xs border border-[#E5E8EE] rounded-md px-2.5 py-1.5 bg-[#F7F8FA]"
+            >
+              <option value="All">All Segments</option>
+              {SEGMENTS.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Filter by support ticket status"
+              value={supportFilter}
+              onChange={(e) => setSupportFilter(e.target.value)}
+              className="text-xs border border-[#E5E8EE] rounded-md px-2.5 py-1.5 bg-[#F7F8FA]"
+            >
+              <option value="All">All Ticket States</option>
+              <option value="ActiveTickets">Open / Active Cases</option>
+              {SUPPORT_STATES.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+          </div>
         }
       />
 
@@ -221,6 +344,14 @@ export function CustomersView() {
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Email *</label>
               <input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Telephone</label>
+              <input value={form.telephone || ''} onChange={(e) => setForm({ ...form, telephone: e.target.value })} placeholder="+44 7..." className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">City / Region</label>
+              <input value={form.city || ''} onChange={(e) => setForm({ ...form, city: e.target.value })} className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md" />
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Segment</label>
@@ -242,14 +373,39 @@ export function CustomersView() {
                 ))}
               </select>
             </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Total Orders</label>
+              <input type="number" min={0} value={form.totalOrders} onChange={(e) => setForm({ ...form, totalOrders: Math.max(0, Number(e.target.value) || 0) })} className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono tabular-nums" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Lifetime Value (£ GBP)</label>
+              <input type="number" min={0} step={0.01} value={form.ltvGbp} onChange={(e) => { const v = Math.max(0, Number(e.target.value) || 0); setForm({ ...form, ltvGbp: v, totalSpendGbp: v }); }} className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md font-mono tabular-nums" />
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-700 mb-1">Support Ticket Subject</label>
               <input value={form.ticketSubject} onChange={(e) => setForm({ ...form, ticketSubject: e.target.value })} className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md" />
             </div>
-            <label className="flex items-center gap-2 text-xs text-[#14263D] pt-6">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Ticket Priority</label>
+              <select value={form.ticketPriority || 'Low'} onChange={(e) => setForm({ ...form, ticketPriority: e.target.value as CustomerRecord['ticketPriority'] })} className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md">
+                {TICKET_PRIORITIES.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Assigned Support Agent</label>
+              <input value={form.assignedAgent || ''} onChange={(e) => setForm({ ...form, assignedAgent: e.target.value })} className="w-full px-3 py-2 text-sm border border-[#E5E8EE] rounded-md" />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-[#14263D] pt-5">
               <input type="checkbox" checked={form.marketingConsent} onChange={(e) => setForm({ ...form, marketingConsent: e.target.checked })} />
               <span>UK Marketing Email Consent Granted</span>
             </label>

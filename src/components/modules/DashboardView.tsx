@@ -65,6 +65,7 @@ import {
   isTaskStartBlocked,
   validateStatusAgainstDependencies,
 } from '../../lib/taskDependencies';
+import { buildDownstreamAlertsForCompletedPredecessor } from '../../lib/taskNotificationService';
 
 type DatePreset = 'Today' | '7D' | '30D' | '90D' | 'This Month' | 'This Year' | 'All Time' | 'Custom';
 type ChartGranularity = 'monthly' | 'daily';
@@ -907,24 +908,18 @@ export function DashboardView({ onNavigate }: { onNavigate: (m: ModuleKey) => vo
     });
 
     if (nextStatus === 'Completed') {
-      const statusLookup = (item: WorkspaceRecord<TaskPayload>) =>
-        item.id === task.id ? 'Completed' : item.status;
-      const unblockedDownstream = records.tasks.filter((candidate) => {
-        if (candidate.id === task.id) return false;
-        if (candidate.status === 'Completed' || candidate.status === 'Cancelled') return false;
-        const deps = getExplicitTaskDependencies(candidate);
-        if (!deps.some((d) => d.predecessorTaskId === task.id && d.enforceBlocking !== false)) {
-          return false;
-        }
-        return !isTaskStartBlocked(candidate, records.tasks, statusLookup);
+      const predAlerts = buildDownstreamAlertsForCompletedPredecessor({
+        completedTaskId: task.id,
+        completedTaskTitle: task.title,
+        allTasks: records.tasks,
+        getEffectiveStatus: (item) => item.status,
       });
-      for (const downstream of unblockedDownstream) {
-        const dp = downstream.payload as TaskPayload;
+      for (const alert of predAlerts) {
         await pushNotification({
-          title: `Task Unblocked: ${downstream.title}`,
-          message: `Assigned to ${dp.assignedTo} · Predecessor "${task.title}" completed — ready to start.`,
-          type: 'Task Status Change',
-          department: dp.department,
+          title: alert.title,
+          message: alert.message,
+          type: alert.type,
+          department: alert.department,
           linkModule: 'team-tasks',
         });
       }
